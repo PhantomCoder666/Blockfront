@@ -692,6 +692,12 @@ function BlockfrontApp() {
     return unsub;
   }, [notify]);
 
+  useEffect(() => {
+    if (authReady && (!isAuthenticated || showAuthModal)) {
+      engineRef.current?.exitPointerLock();
+    }
+  }, [authReady, isAuthenticated, showAuthModal]);
+
   // Periodically check online status of accepted friends
   useEffect(() => {
     if (connStatus !== 'connected' || profile.isGuest) return;

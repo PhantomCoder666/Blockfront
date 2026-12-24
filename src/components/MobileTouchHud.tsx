@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
-import { Crosshair, Menu, RotateCw, Swords, Target } from 'lucide-react';
+import { Anchor, Crosshair, Menu, RotateCw, Swords, Target } from 'lucide-react';
 import type { BlockfrontEngine, HudState } from '../game/engine';
+import { SCORESTREAKS } from '../shared/gunsmith';
 
 interface MobileTouchHudProps {
   engine: BlockfrontEngine | null;
@@ -191,9 +192,35 @@ export function MobileTouchHud({
         </div>
       )}
 
+      {/* Clickable Ready Scorestreaks (Top-Right Below Killfeed) */}
+      {!hud.inHub && (hud.streaksReady.uav || hud.streaksReady.turret || hud.streaksReady.orbital) && (
+        <div className="pointer-events-auto fixed right-4 top-28 flex flex-col items-end gap-1.5">
+          {SCORESTREAKS.filter((st) => hud.streaksReady[st.id]).map((st) => (
+            <button
+              key={st.id}
+              onClick={() => engine?.triggerStreak(st.id)}
+              className="rounded border border-amber-400 bg-amber-500/90 px-3 py-1.5 text-xs font-black text-slate-950 shadow-lg active:scale-95"
+            >
+              DEPLOY {st.shortName.toUpperCase()}
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Right-Side Combat Action Cluster (min 44px touch targets) */}
       <div className="pointer-events-auto fixed bottom-24 right-5 flex flex-col items-end gap-3">
         <div className="flex items-center gap-2.5">
+          <button
+            onClick={() => engine?.triggerGrapple()}
+            aria-label="Grapple Hook"
+            className={`flex h-12 w-12 items-center justify-center rounded-full border active:scale-95 ${
+              hud.grappleActive || hud.grappleCooldownPct >= 1
+                ? 'border-cyan-400 bg-cyan-500/25 text-cyan-200'
+                : 'border-white/15 bg-[#0f172a]/85 text-slate-500'
+            }`}
+          >
+            <Anchor className="h-5 w-5" />
+          </button>
           <button
             onClick={() => engine?.triggerVirtualReload()}
             aria-label="Reload"

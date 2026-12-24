@@ -33,6 +33,12 @@ import {
 } from './services/firebase';
 import { gameNetwork } from './services/network';
 import { ARENAS, getArenaById } from './shared/maps';
+import {
+  attachmentUnlockKey,
+  DEFAULT_PERKS,
+  getPerkById,
+  getWeaponAttachments,
+} from './shared/gunsmith';
 import { applyWeaponMasteryUpdates, GUN_GAME_LADDER } from './shared/mastery';
 import {
   applyXpGain,
@@ -61,6 +67,7 @@ import {
 } from './shared/battlePass';
 import { RARITY_META } from './shared/shop';
 import type {
+  AttachmentSlot,
   BattlePassReward,
   BotDifficulty,
   CaseSpec,
@@ -71,6 +78,8 @@ import type {
   LobbySettings,
   MatchRecord,
   PartyState,
+  PerkId,
+  PerkSlot,
   PlayerProfile,
   PlayerSettings,
   QueueMode,
@@ -212,6 +221,15 @@ const INITIAL_HUD: HudState = {
   kothHill: null,
   gunTier: 0,
   gunMaxTier: GUN_GAME_LADDER.length,
+  grappleCooldownPct: 1,
+  grappleActive: false,
+  wallRunning: false,
+  perks: DEFAULT_PERKS,
+  streakKills: 0,
+  streakCosts: { uav: 3, turret: 5, orbital: 7 },
+  streaksReady: { uav: false, turret: false, orbital: false },
+  uavActive: false,
+  minimapBlips: [],
   killcam: null,
   spectating: null,
   weaponBreakdown: {},
@@ -331,7 +349,13 @@ function BlockfrontApp() {
         console.error('Failed to sync profile:', err);
       });
     }
-    gameNetwork.send({ type: 'lobby:loadout', loadout: next.loadout, skins: next.skins });
+    gameNetwork.send({
+      type: 'lobby:loadout',
+      loadout: next.loadout,
+      skins: next.skins,
+      attachments: next.weaponAttachments,
+      perks: next.perks,
+    });
     engineRef.current?.setIdentity(next.uid, next.callsign, next.loadout, next.skins, next);
   }, []);
 
@@ -497,6 +521,8 @@ function BlockfrontApp() {
             practiceMode: 'duel',
             loadout: profileRef.current.loadout,
             skins: profileRef.current.skins,
+            attachments: profileRef.current.weaponAttachments,
+            perks: profileRef.current.perks,
           });
         } else if (action === 'armory') {
           engine.showMenuArena('hub-lobby');
@@ -536,6 +562,8 @@ function BlockfrontApp() {
             callsign: cloudProfile.callsign,
             loadout: cloudProfile.loadout,
             skins: cloudProfile.skins,
+            attachments: cloudProfile.weaponAttachments,
+            perks: cloudProfile.perks,
             mmr: cloudProfile.mmr ?? 1000,
             prestige: cloudProfile.prestige ?? 0,
           });
@@ -716,6 +744,8 @@ function BlockfrontApp() {
       practiceMode,
       loadout: profile.loadout,
       skins: profile.skins,
+      attachments: profile.weaponAttachments,
+      perks: profile.perks,
     });
   };
 
@@ -726,6 +756,8 @@ function BlockfrontApp() {
         callsign: profile.callsign,
         loadout: profile.loadout,
         skins: profile.skins,
+        attachments: profile.weaponAttachments,
+        perks: profile.perks,
         mmr: profile.mmr ?? 1000,
         prestige: profile.prestige ?? 0,
       });
@@ -872,6 +904,66 @@ function BlockfrontApp() {
       skins: { primary: skinId, secondary: skinId, melee: skinId, utility: skinId },
     });
     notify('Wrap applied to all weapon slots.');
+  };
+
+  const handleEquipAttachment = (weaponId: string, slot: AttachmentSlot, attachmentId: string) => {
+    const cur = profileRef.current;
+    const prevWeaponAtts = getWeaponAttachments(weaponId, cur.weaponAttachments);
+    const nextMap = {
+      ...(cur.weaponAttachments ?? {}),
+      [weaponId]: { ...prevWeaponAtts, [slot]: attachmentId },
+    };
+    engineRef.current?.updateLoadout(cur.loadout, cur.skins, nextMap, cur.perks);
+    persistProfile({
+      ...cur,
+      weaponAttachments: nextMap,
+    });
+  };
+
+  const handleUnlockAttachment = (weaponId: string, slot: AttachmentSlot, attachmentId: string, cost: number) => {
+    const cur = profileRef.current;
+    const key = attachmentUnlockKey(slot, attachmentId);
+    const unlocked = cur.unlockedAttachments ?? [];
+    if (cur.keys < cost || unlocked.includes(key)) return;
+    const prevWeaponAtts = getWeaponAttachments(weaponId, cur.weaponAttachments);
+    const nextMap = {
+      ...(cur.weaponAttachments ?? {}),
+      [weaponId]: { ...prevWeaponAtts, [slot]: attachmentId },
+    };
+    engineRef.current?.updateLoadout(cur.loadout, cur.skins, nextMap, cur.perks);
+    persistProfile({
+      ...cur,
+      keys: cur.keys - cost,
+      unlockedAttachments: [...unlocked, key],
+      weaponAttachments: nextMap,
+    });
+    notify('Attachment unlocked and equipped!');
+  };
+
+  const handleEquipPerk = (slot: PerkSlot, perkId: PerkId) => {
+    const cur = profileRef.current;
+    const nextPerks = { ...(cur.perks ?? DEFAULT_PERKS), [slot]: perkId };
+    engineRef.current?.updateLoadout(cur.loadout, cur.skins, cur.weaponAttachments, nextPerks);
+    persistProfile({
+      ...cur,
+      perks: nextPerks,
+    });
+    notify(`${getPerkById(perkId)?.name ?? 'Perk'} equipped.`);
+  };
+
+  const handleUnlockPerk = (slot: PerkSlot, perkId: PerkId, cost: number) => {
+    const cur = profileRef.current;
+    const unlocked = cur.unlockedPerks ?? ['lightweight', 'sleight-of-hand', 'quick-fix'];
+    if (cur.keys < cost || unlocked.includes(perkId)) return;
+    const nextPerks = { ...(cur.perks ?? DEFAULT_PERKS), [slot]: perkId };
+    engineRef.current?.updateLoadout(cur.loadout, cur.skins, cur.weaponAttachments, nextPerks);
+    persistProfile({
+      ...cur,
+      keys: cur.keys - cost,
+      unlockedPerks: [...unlocked, perkId],
+      perks: nextPerks,
+    });
+    notify(`${getPerkById(perkId)?.name ?? 'Perk'} unlocked and equipped!`);
   };
 
   const applyBpReward = (base: PlayerProfile, reward: BattlePassReward): { next: PlayerProfile; note: string } => {
@@ -1140,6 +1232,7 @@ function BlockfrontApp() {
           onSkipKillcam={() => engineRef.current?.skipKillcam()}
           onCycleSpectator={(dir) => engineRef.current?.cycleSpectator(dir)}
           onToggleFreeCam={() => engineRef.current?.toggleFreeCam()}
+          onTriggerStreak={(streak) => engineRef.current?.triggerStreak(streak)}
           connectionStatus={connStatus}
         />
       )}
@@ -1621,6 +1714,10 @@ function BlockfrontApp() {
                 onUnlockSkin={handleUnlockSkin}
                 onEquipFinisher={handleEquipFinisher}
                 onUnlockFinisher={handleUnlockFinisher}
+                onEquipAttachment={handleEquipAttachment}
+                onUnlockAttachment={handleUnlockAttachment}
+                onEquipPerk={handleEquipPerk}
+                onUnlockPerk={handleUnlockPerk}
               />
             )}
 

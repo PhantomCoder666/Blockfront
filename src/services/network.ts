@@ -1,7 +1,25 @@
-import type { ClientMessage, LoadoutSelection, ServerMessage, SkinSelection } from '../shared/types';
+import type {
+  ClientMessage,
+  LoadoutSelection,
+  PerkSelection,
+  ServerMessage,
+  SkinSelection,
+  WeaponAttachmentSelection,
+} from '../shared/types';
 
 type MessageListener = (msg: ServerMessage) => void;
 type StatusListener = (status: 'connecting' | 'connected' | 'reconnecting' | 'disconnected') => void;
+
+export interface NetworkIdentity {
+  playerId: string;
+  callsign: string;
+  loadout: LoadoutSelection;
+  skins: SkinSelection;
+  attachments?: Record<string, WeaponAttachmentSelection>;
+  perks?: PerkSelection;
+  mmr?: number;
+  prestige?: number;
+}
 
 export class BlockfrontNetwork {
   private ws: WebSocket | null = null;
@@ -9,14 +27,7 @@ export class BlockfrontNetwork {
   private statusListeners = new Set<StatusListener>();
   private reconnectTimer: number | null = null;
   private intentionalClose = false;
-  private lastIdentify: {
-    playerId: string;
-    callsign: string;
-    loadout: LoadoutSelection;
-    skins: SkinSelection;
-    mmr?: number;
-    prestige?: number;
-  } | null = null;
+  private lastIdentify: NetworkIdentity | null = null;
   private reconnectToken: string | undefined;
   public status: 'connecting' | 'connected' | 'reconnecting' | 'disconnected' = 'disconnected';
 
@@ -36,14 +47,7 @@ export class BlockfrontNetwork {
     return () => this.statusListeners.delete(fn);
   }
 
-  public connect(identity: {
-    playerId: string;
-    callsign: string;
-    loadout: LoadoutSelection;
-    skins: SkinSelection;
-    mmr?: number;
-    prestige?: number;
-  }) {
+  public connect(identity: NetworkIdentity) {
     this.lastIdentify = identity;
     this.intentionalClose = false;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
@@ -110,6 +114,8 @@ export class BlockfrontNetwork {
       callsign: this.lastIdentify.callsign,
       loadout: this.lastIdentify.loadout,
       skins: this.lastIdentify.skins,
+      attachments: this.lastIdentify.attachments,
+      perks: this.lastIdentify.perks,
       mmr: this.lastIdentify.mmr,
       prestige: this.lastIdentify.prestige,
       reconnectToken: this.reconnectToken,

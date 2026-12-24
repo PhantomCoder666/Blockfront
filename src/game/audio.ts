@@ -80,8 +80,13 @@ class SoundEngine {
     osc.stop(now + duration + 0.02);
   }
 
-  public playShot(category: WeaponCategory, distant = false) {
+  public playShot(category: WeaponCategory, distant = false, suppressed = false) {
     const distScale = distant ? 0.32 : 1;
+    if (suppressed && !distant) {
+      this.playNoise(0.065, 2200, 1.4, 0.18, 'bandpass');
+      this.playTone(320, 110, 0.055, 0.12, 'sine');
+      return;
+    }
     switch (category) {
       case 'sniper':
         this.playNoise(0.28, 1200, 0.7, 0.52 * distScale, 'lowpass');
@@ -268,6 +273,40 @@ class SoundEngine {
       this.playTone(680, 1120, 0.12, 0.18, 'triangle');
       this.playNoise(0.14, 2100, 1.0, 0.15, 'highpass');
     }
+  }
+
+  public playGrapple() {
+    this.playNoise(0.14, 2400, 1.6, 0.2, 'bandpass');
+    this.playTone(420, 980, 0.16, 0.16, 'triangle');
+  }
+
+  public playWallRunStep() {
+    this.playNoise(0.04, 580, 1.4, 0.085, 'bandpass');
+    this.playTone(120, 85, 0.04, 0.05, 'sine');
+  }
+
+  public playCrateDamage(destroyed: boolean) {
+    if (destroyed) {
+      this.playNoise(0.24, 520, 0.8, 0.32, 'lowpass');
+      this.playTone(140, 48, 0.2, 0.24, 'triangle');
+    } else {
+      this.playNoise(0.06, 860, 1.3, 0.14, 'bandpass');
+    }
+  }
+
+  public playUavPing() {
+    this.playTone(980, 1320, 0.14, 0.16, 'sine');
+    this.playTone(1320, 1680, 0.18, 0.14, 'triangle', 0.12);
+  }
+
+  public playTurretShot() {
+    this.playNoise(0.05, 1900, 1.1, 0.14, 'bandpass');
+    this.playTone(320, 120, 0.05, 0.1, 'square');
+  }
+
+  public playOrbitalStrike() {
+    this.playTone(880, 160, 0.5, 0.28, 'sawtooth');
+    this.playNoise(0.6, 480, 0.6, 0.52, 'lowpass');
   }
 }
 

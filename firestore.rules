@@ -36,6 +36,15 @@ service cloud.firestore {
         && l.utility is string && l.utility.size() <= 40;
     }
 
+    function isValidPerks(p) {
+      return p is map
+        && p.keys().hasAll(['mobility', 'handling', 'survivor'])
+        && p.keys().hasOnly(['mobility', 'handling', 'survivor'])
+        && p.mobility is string && p.mobility.size() <= 24
+        && p.handling is string && p.handling.size() <= 24
+        && p.survivor is string && p.survivor.size() <= 24;
+    }
+
     function isValidStats(s) {
       return s is map
         && s.keys().hasAll(['wins', 'losses', 'eliminations', 'deaths', 'headshots', 'damageDealt', 'matchesPlayed', 'winStreak', 'bestStreak'])
@@ -73,7 +82,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid', 'callsign', 'level', 'xp', 'keys',
           'prestige', 'mmr', 'rankedWins', 'rankedMatches', 'rankedPeakMmr', 'weaponMastery',
-          'loadout', 'skins', 'unlockedWeapons', 'unlockedSkins',
+          'loadout', 'skins', 'weaponAttachments', 'unlockedAttachments', 'perks', 'unlockedPerks',
+          'unlockedWeapons', 'unlockedSkins',
           'equippedFinisher', 'unlockedFinishers',
           'equippedCharSkin', 'unlockedCharSkins',
           'battlePass',
@@ -93,6 +103,10 @@ service cloud.firestore {
         && (!('weaponMastery' in data) || (data.weaponMastery is map && data.weaponMastery.size() <= 48))
         && isValidLoadout(data.loadout)
         && isValidLoadout(data.skins)
+        && (!('weaponAttachments' in data) || (data.weaponAttachments is map && data.weaponAttachments.size() <= 48))
+        && (!('unlockedAttachments' in data) || (data.unlockedAttachments is list && data.unlockedAttachments.size() <= 32))
+        && (!('perks' in data) || isValidPerks(data.perks))
+        && (!('unlockedPerks' in data) || (data.unlockedPerks is list && data.unlockedPerks.size() <= 24))
         && data.unlockedWeapons is list && data.unlockedWeapons.size() > 0 && data.unlockedWeapons.size() <= 64
         && data.unlockedWeapons[0] is string
         && data.unlockedSkins is list && data.unlockedSkins.size() > 0 && data.unlockedSkins.size() <= 48
@@ -211,7 +225,8 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'callsign', 'level', 'xp', 'keys',
           'prestige', 'mmr', 'rankedWins', 'rankedMatches', 'rankedPeakMmr', 'weaponMastery',
-          'loadout', 'skins', 'unlockedWeapons', 'unlockedSkins',
+          'loadout', 'skins', 'weaponAttachments', 'unlockedAttachments', 'perks', 'unlockedPerks',
+          'unlockedWeapons', 'unlockedSkins',
           'equippedFinisher', 'unlockedFinishers', 'equippedCharSkin', 'unlockedCharSkins',
           'battlePass', 'stats', 'challengeDay', 'challenges', 'updatedAt'
         ]);

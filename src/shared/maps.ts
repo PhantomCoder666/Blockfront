@@ -14,6 +14,18 @@ function makeBox(
   return { x, y, z, w, h, d, mat, collidable, label };
 }
 
+function makeCrate(
+  x: number,
+  y: number,
+  z: number,
+  w = 1.8,
+  h = 1.5,
+  d = 1.8,
+  maxHp = 95
+): ArenaBlock {
+  return { x, y, z, w, h, d, mat: 'wood', collidable: true, destructible: true, maxHp };
+}
+
 /**
  * Generates an axis-aligned stepped staircase so players smoothly step up to elevated platforms.
  */
@@ -231,6 +243,12 @@ const sunlitCourtyard: ArenaSpec = {
     makeBox(4.8, 0, 15.5, 3.1, 0.35, 1.1, 'grass', false),
     makeBox(0, 0, 17.5, 3.0, 1.25, 1.2, 'trim-red'),
 
+    // Destructible flank crates
+    makeCrate(-8.8, 0, -5.2, 1.8, 1.5, 1.8, 95),
+    makeCrate(8.8, 0, 5.2, 1.8, 1.5, 1.8, 95),
+    makeCrate(8.8, 0, -5.2, 1.6, 1.4, 1.6, 90),
+    makeCrate(-8.8, 0, 5.2, 1.6, 1.4, 1.6, 90),
+
     // Overhead pergola beams (visual elegance)
     makeBox(0, 5.2, -10.5, 15.0, 0.5, 1.2, 'wood', false),
     makeBox(0, 5.2, 10.5, 15.0, 0.5, 1.2, 'wood', false),
@@ -320,6 +338,12 @@ const metroStation: ArenaSpec = {
     makeBox(13.8, 0.9, 5.5, 3.0, 1.5, 1.6, 'container-red'),
     makeBox(-13.8, 0.9, 15.5, 3.6, 1.35, 1.4, 'steel'),
     makeBox(13.8, 0.9, -15.5, 3.6, 1.35, 1.4, 'steel'),
+
+    // Destructible transit cargo crates
+    makeCrate(-4.8, 0, -8.8, 1.8, 1.5, 1.8, 95),
+    makeCrate(4.8, 0, 8.8, 1.8, 1.5, 1.8, 95),
+    makeCrate(4.8, 0, -8.8, 1.8, 1.5, 1.8, 95),
+    makeCrate(-4.8, 0, 8.8, 1.8, 1.5, 1.8, 95),
 
     // Spawn divider barriers
     makeBox(0, 0, -17.5, 5.4, 1.45, 1.2, 'metal-dark'),
@@ -822,6 +846,27 @@ export const HUB_LOBBY_ARENA: ArenaSpec = {
   ],
 };
 
+function finalizeArena(arena: ArenaSpec): ArenaSpec {
+  const blocks = arena.blocks.map((b, i) => {
+    const id = b.id ?? `${arena.id}:b${i}`;
+    const isDestructibleCrate =
+      b.destructible ??
+      (b.collidable !== false &&
+        b.mat === 'wood' &&
+        Math.max(b.w, b.d) <= 6.2 &&
+        b.h <= 3.0);
+    return {
+      ...b,
+      id,
+      destructible: isDestructibleCrate,
+      maxHp: isDestructibleCrate
+        ? b.maxHp ?? Math.round(75 + Math.min(90, b.w * b.h * b.d * 5))
+        : b.maxHp,
+    };
+  });
+  return { ...arena, blocks };
+}
+
 export const ARENAS: ArenaSpec[] = [
   containerYard,
   sunlitCourtyard,
@@ -830,7 +875,7 @@ export const ARENAS: ArenaSpec[] = [
   neonWarehouse,
   docksideDistrict,
   summitCompound,
-];
+].map(finalizeArena);
 
 export const ARENA_MAP = new Map<string, ArenaSpec>(ARENAS.map((a) => [a.id, a]));
 

@@ -1,9 +1,25 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { gameNetwork } from '../services/network';
+import {
+  DEFAULT_PERKS,
+  getStreakCost,
+  getWeaponAttachments,
+  resolveWeaponWithAttachments,
+  type ResolvedWeaponStats,
+  SCORESTREAKS,
+} from '../shared/gunsmith';
 import { getArenaById, getKothHillsForArena } from '../shared/maps';
 import { GUN_GAME_LADDER } from '../shared/mastery';
-import { getFloorHeightAt, hasLineOfSight, raycastArena, raycastPlayerHitbox, resolvePlayerPhysics, stepProjectile } from '../shared/physics';
+import {
+  getFloorHeightAt,
+  hasLineOfSight,
+  raycastArena,
+  raycastArenaDetailed,
+  raycastPlayerHitbox,
+  resolvePlayerPhysics,
+  stepProjectile,
+} from '../shared/physics';
 import { calculateMatchRewards } from '../shared/progression';
 import type {
   ActiveProjectile,
@@ -17,12 +33,17 @@ import type {
   LoadoutSelection,
   MatchPhase,
   NetPlayerState,
+  OrbitalStrikeState,
+  PerkSelection,
   PlayerProfile,
   PlayerSettings,
   RoomSnapshot,
   ServerMessage,
   SkinSelection,
+  StreakId,
   TeamId,
+  TurretState,
+  WeaponAttachmentSelection,
   WeaponSlot,
   WeaponSpec,
 } from '../shared/types';
@@ -41,7 +62,7 @@ import {
 } from '../shared/weapons';
 import { soundEngine } from './audio';
 import { buildHubProps, drawLeaderboardCanvas, type HubSceneHandle } from './hubProps';
-import { buildCharacterRig, buildWeaponModel, type CharacterRig } from './models';
+import { buildCharacterRig, buildTurretRig, buildWeaponModel, type CharacterRig, type TurretRig } from './models';
 import { createMaterialLibrary, type MaterialLibrary } from './textures';
 
 export interface FloatingDamage {
@@ -113,6 +134,21 @@ export interface HudState {
   kothHill: KothHillState | null;
   gunTier: number;
   gunMaxTier: number;
+  grappleCooldownPct: number;
+  grappleActive: boolean;
+  wallRunning: boolean;
+  perks: PerkSelection;
+  streakKills: number;
+  streakCosts: Record<StreakId, number>;
+  streaksReady: Record<StreakId, boolean>;
+  uavActive: boolean;
+  minimapBlips: {
+    id: string;
+    x: number;
+    z: number;
+    kind: 'enemy' | 'ally' | 'turret';
+    team: TeamId;
+  }[];
   killcam: null | {
     killerName: string;
     weaponName: string;
@@ -345,6 +381,8 @@ export class BlockfrontEngine {
   private localTeam: TeamId = 'blue';
   private loadout: LoadoutSelection = { ...DEFAULT_LOADOUT };
   private skins: SkinSelection = { ...DEFAULT_SKINS };
+  private weaponAttachments: Record<string, WeaponAttachmentSelection> = {};
+  private perks: PerkSelection = { ...DEFAULT_PERKS };
   private settings: PlayerSettings = {
     sensitivity: 1.0,
     fov: 78,
@@ -358,7 +396,7 @@ export class BlockfrontEngine {
     aimAssist: 'auto',
   };
 
-  // Local player kinematics
+  // Local player kinematics & arcade movement (Wall-Run + Grapple Hook)
   private playerPos = new THREE.Vector3(0, 0, -18);
   private playerVel = new THREE.Vector3();
   private yaw = 0;
@@ -372,6 +410,17 @@ export class BlockfrontEngine {
   private slideCooldown = 0;
   private slideDir = new THREE.Vector3();
   private sprinting = false;
+  private wallRunning = false;
+  private wallNormal = new THREE.Vector3();
+  private wallSideSign = 0;
+  private wallRunTimer = 0;
+  private wallRunCooldown = 0;
+  private wallRunStepTimer = 0;
+  private grappleActive = false;
+  private grappleAnchor = new THREE.Vector3();
+  private grappleTimer = 0;
+  private grappleCooldown = 0;
+  private grappleLine: THREE.Line | null = null;
   private hp = MAX_PLAYER_HP;
   private alive = true;
   private eyeHeightCurrent = PLAYER_EYE_HEIGHT;
@@ -382,6 +431,23 @@ export class BlockfrontEngine {
   private localDeaths = 0;
   private localHeadshots = 0;
   private localDamage = 0;
+
+  // Destructible Cover, Scorestreaks & Radar state
+  private blockMeshes = new Map<string, THREE.Mesh>();
+  private blockHp = new Map<string, number>();
+  private destroyedBlockIds = new Set<string>();
+  private streakKills = 0;
+  private unlockedStreaks = new Set<StreakId>();
+  private localUavUntil = 0;
+  private onlineUavUntilBlue = 0;
+  private onlineUavUntilRed = 0;
+  private onlineUavUntilSelf = 0;
+  private localTurrets: TurretState[] = [];
+  private localOrbitalStrikes: (OrbitalStrikeState & { detonated?: boolean })[] = [];
+  private turretRigs = new Map<string, { rig: TurretRig; lastFireAt: number }>();
+  private orbitalMeshes = new Map<string, { ring: THREE.Mesh; beam: THREE.Mesh }>();
+  private botGunfireAt = new Map<string, number>();
+  private onlineGunfireAt = new Map<string, number>();
 
   // Weapon state
   private activeSlot: WeaponSlot = 'primary';
@@ -569,6 +635,12 @@ export class BlockfrontEngine {
     if (profile) {
       this.profileSnapshot = profile;
       this.equippedFinisherId = profile.equippedFinisher ?? 'prism-shatter';
+      if (profile.weaponAttachments) {
+        this.weaponAttachments = { ...profile.weaponAttachments };
+      }
+      if (profile.perks) {
+        this.perks = { ...profile.perks };
+      }
       if (this.hubHandle) {
         drawLeaderboardCanvas(this.hubHandle.leaderboardCanvas, profile, this.leaderboardSnapshot);
         this.hubHandle.leaderboardTex.needsUpdate = true;
@@ -715,6 +787,8 @@ export class BlockfrontEngine {
     teamSize: 1 | 2;
     loadout: LoadoutSelection;
     skins: SkinSelection;
+    attachments?: Record<string, WeaponAttachmentSelection>;
+    perks?: PerkSelection;
     practiceMode?: 'duel' | 'gun-game' | 'koth';
   }) {
     soundEngine.unlock();
@@ -730,6 +804,8 @@ export class BlockfrontEngine {
     this.practiceTeamSize = opts.teamSize;
     this.loadout = { ...opts.loadout };
     this.skins = { ...opts.skins };
+    if (opts.attachments) this.weaponAttachments = { ...opts.attachments };
+    if (opts.perks) this.perks = { ...opts.perks };
     this.localTeam = this.practiceVariant === 'gun-game' ? 'ffa' : 'blue';
     this.roundsToWin = this.practiceVariant === 'gun-game' ? GUN_GAME_LADDER.length : this.practiceVariant === 'koth' ? 100 : 5;
     this.roundTimeSec = this.practiceVariant === 'gun-game' ? 240 : this.practiceVariant === 'koth' ? 240 : 90;
@@ -762,6 +838,12 @@ export class BlockfrontEngine {
     this.winnerTeam = null;
     this.roundReason = '';
     this.killStreak = 0;
+    this.streakKills = 0;
+    this.unlockedStreaks.clear();
+    this.localUavUntil = 0;
+    this.grappleCooldown = 0;
+    this.grappleActive = false;
+    this.wallRunning = false;
     this.killStreakLabel = '';
     this.hubTestWeaponId = null;
     this.hubPrompt = null;
@@ -844,9 +926,16 @@ export class BlockfrontEngine {
     this.kothBeamMat.color.setHex(hex);
   }
 
-  public updateLoadout(loadout: LoadoutSelection, skins: SkinSelection) {
+  public updateLoadout(
+    loadout: LoadoutSelection,
+    skins: SkinSelection,
+    attachments?: Record<string, WeaponAttachmentSelection>,
+    perks?: PerkSelection
+  ) {
     this.loadout = { ...loadout };
     this.skins = { ...skins };
+    if (attachments) this.weaponAttachments = { ...attachments };
+    if (perks) this.perks = { ...perks };
     this.resetRoundAmmo();
     this.equipSlot(this.activeSlot, true);
     this.emitHud();
@@ -887,6 +976,11 @@ export class BlockfrontEngine {
     this.kothHill = snapshot.kothHill ?? null;
     this.updateKothVisual(this.kothHill);
     this.practiceResult = null;
+    this.streakKills = 0;
+    this.unlockedStreaks.clear();
+    this.grappleCooldown = 0;
+    this.grappleActive = false;
+    this.wallRunning = false;
     this.roundsToWin = snapshot.mode === 'gun-game' ? GUN_GAME_LADDER.length : snapshot.mode === 'koth' ? snapshot.settings.scoreLimit || 100 : snapshot.settings.roundsToWin;
     this.roundTimeSec = snapshot.settings.roundTimeSec;
 
@@ -895,6 +989,8 @@ export class BlockfrontEngine {
       this.localTeam = me.team;
       this.loadout = { ...me.loadout };
       this.skins = { ...me.skins };
+      if (me.attachments) this.weaponAttachments = { ...me.attachments };
+      if (me.perks) this.perks = { ...me.perks };
       this.playerPos.set(me.x, me.y, me.z);
       this.yaw = me.yaw;
       this.pitch = me.pitch;
@@ -1003,8 +1099,30 @@ export class BlockfrontEngine {
   }
 
   public triggerVirtualJump() {
-    if (!this.alive || !this.grounded) return;
+    if (!this.alive) return;
     if (this.phase !== 'playing' && this.phase !== 'sudden-death') return;
+
+    // Grapple slingshot release
+    if (this.grappleActive) {
+      this.grappleActive = false;
+      this.playerVel.y = Math.max(this.playerVel.y, 7.6);
+      soundEngine.playJump();
+      return;
+    }
+
+    // Wall-kick directional leap
+    if (this.wallRunning) {
+      const kickSpd = this.perks.mobility === 'lightweight' ? 12.6 : 11.4;
+      this.playerVel.x = this.wallNormal.x * 8.4 + -Math.sin(this.yaw) * kickSpd;
+      this.playerVel.z = this.wallNormal.z * 8.4 + -Math.cos(this.yaw) * kickSpd;
+      this.playerVel.y = 9.2;
+      this.wallRunning = false;
+      this.wallRunCooldown = 0.28;
+      soundEngine.playJump();
+      return;
+    }
+
+    if (!this.grounded) return;
     this.playerVel.y = this.sliding ? 9.5 : 8.4;
     this.grounded = false;
     if (this.sliding) {
@@ -1019,6 +1137,120 @@ export class BlockfrontEngine {
       this.virtualSlide = false;
     }
     soundEngine.playJump();
+  }
+
+  public triggerGrapple() {
+    if (!this.alive || this.killcamActive) return;
+    if (this.engineMode !== 'hub' && this.phase !== 'playing' && this.phase !== 'sudden-death') return;
+
+    if (this.grappleActive) {
+      this.grappleActive = false;
+      return;
+    }
+    if (this.grappleCooldown > 0) return;
+
+    this.camera.getWorldDirection(_dirVec);
+    const ox = this.camera.position.x;
+    const oy = this.camera.position.y;
+    const oz = this.camera.position.z;
+    const hit = raycastArenaDetailed(
+      this.arena,
+      ox,
+      oy,
+      oz,
+      _dirVec.x,
+      _dirVec.y,
+      _dirVec.z,
+      38,
+      this.destroyedBlockIds
+    );
+    if (!hit || hit.dist < 2.2) return;
+
+    this.grappleActive = true;
+    this.grappleAnchor.set(ox + _dirVec.x * hit.dist, oy + _dirVec.y * hit.dist, oz + _dirVec.z * hit.dist);
+    this.grappleTimer = 1.65;
+    this.grappleCooldown = this.perks.mobility === 'overdrive-hook' ? 5.6 : 8.0;
+    this.sliding = false;
+    this.virtualSlide = false;
+    this.wallRunning = false;
+    this.grounded = false;
+    soundEngine.playGrapple();
+    this.emitHud();
+  }
+
+  public triggerStreak(streak: StreakId) {
+    if (!this.alive || this.killcamActive) return;
+    if (this.engineMode !== 'practice' && this.engineMode !== 'online') return;
+    if (this.phase !== 'playing' && this.phase !== 'sudden-death') return;
+    if (!this.unlockedStreaks.has(streak)) return;
+
+    this.unlockedStreaks.delete(streak);
+
+    this.camera.getWorldDirection(_dirVec);
+    const ox = this.camera.position.x;
+    const oy = this.camera.position.y;
+    const oz = this.camera.position.z;
+    const hitDist = raycastArena(this.arena, ox, oy, oz, _dirVec.x, _dirVec.y, _dirVec.z, 75, this.destroyedBlockIds);
+    const aimPt: [number, number, number] =
+      hitDist !== null
+        ? [ox + _dirVec.x * hitDist, oy + _dirVec.y * hitDist, oz + _dirVec.z * hitDist]
+        : [
+            this.playerPos.x + -Math.sin(this.yaw) * 14,
+            0,
+            this.playerPos.z + -Math.cos(this.yaw) * 14,
+          ];
+
+    if (this.engineMode === 'online') {
+      gameNetwork.send({ type: 'combat:streak', streak, target: aimPt });
+      this.emitHud();
+      return;
+    }
+
+    const now = performance.now();
+    if (streak === 'uav') {
+      this.localUavUntil = now + 12000;
+      soundEngine.playUavPing();
+      this.killStreakLabel = 'RECON UAV ACTIVE';
+      this.killStreakAt = now;
+    } else if (streak === 'turret') {
+      const tx = THREE.MathUtils.clamp(this.playerPos.x + -Math.sin(this.yaw) * 1.9, -this.arena.halfW + 1.2, this.arena.halfW - 1.2);
+      const tz = THREE.MathUtils.clamp(this.playerPos.z + -Math.cos(this.yaw) * 1.9, -this.arena.halfD + 1.2, this.arena.halfD - 1.2);
+      const ty = getFloorHeightAt(this.arena, tx, tz, this.playerPos.y + 1.0, 0.4, this.destroyedBlockIds);
+      const turret: TurretState = {
+        id: `tur-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        ownerId: this.localPlayerId,
+        team: this.localTeam,
+        x: tx,
+        y: ty,
+        z: tz,
+        yaw: this.yaw,
+        hp: 180,
+        maxHp: 180,
+        expiresAt: now + 22000,
+      };
+      this.localTurrets.push(turret);
+      soundEngine.playUiClick();
+      this.killStreakLabel = 'SENTRY TURRET DEPLOYED';
+      this.killStreakAt = now;
+    } else if (streak === 'orbital') {
+      const floorY = getFloorHeightAt(this.arena, aimPt[0], aimPt[2], 12, 0.3, this.destroyedBlockIds);
+      const strike: OrbitalStrikeState & { detonated?: boolean } = {
+        id: `orb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        ownerId: this.localPlayerId,
+        team: this.localTeam,
+        x: aimPt[0],
+        y: floorY,
+        z: aimPt[2],
+        impactAt: now + 1350,
+        expiresAt: now + 2400,
+        detonated: false,
+      };
+      this.localOrbitalStrikes.push(strike);
+      soundEngine.playUavPing();
+      this.killStreakLabel = 'ORBITAL STRIKE INBOUND';
+      this.killStreakAt = now;
+    }
+    this.emitHud();
   }
 
   public triggerVirtualCrouchSlide() {
@@ -1139,7 +1371,10 @@ export class BlockfrontEngine {
       } else if (msg.type === 'combat:shot') {
         if (msg.shooterId !== this.localPlayerId) {
           const w = getWeaponById(msg.weaponId);
-          soundEngine.playShot(w.category, true);
+          soundEngine.playShot(w.category, true, msg.suppressed);
+          if (!msg.suppressed) {
+            this.onlineGunfireAt.set(msg.shooterId, performance.now());
+          }
           const origin = new THREE.Vector3(...msg.origin);
           msg.endPoints.forEach((ep) => this.spawnTracer(origin, new THREE.Vector3(...ep), 0xfbbf24));
         }
@@ -1155,6 +1390,9 @@ export class BlockfrontEngine {
           });
           if (msg.fatal) {
             this.recordKillStreak();
+            if (this.perks.survivor === 'quick-fix' && this.alive) {
+              this.hp = Math.min(MAX_PLAYER_HP, this.hp + 45);
+            }
             this.spawnFinisherEffect(new THREE.Vector3(...msg.hitPoint), this.equippedFinisherId);
             soundEngine.playElimination();
           }
@@ -1169,6 +1407,16 @@ export class BlockfrontEngine {
         const remote = this.remoteRigs.get(msg.targetId);
         if (remote) remote.hitFlashAt = performance.now();
         this.spawnImpactSpark(new THREE.Vector3(...msg.hitPoint), msg.headshot ? 0xf59e0b : 0xef4444);
+      } else if (msg.type === 'combat:blockDestroyed') {
+        this.markBlockDestroyed(msg.blockId, msg.x, msg.y, msg.z);
+      } else if (msg.type === 'combat:streakTriggered') {
+        if (msg.streak === 'uav') {
+          soundEngine.playUavPing();
+        } else if (msg.streak === 'orbital') {
+          soundEngine.playOrbitalStrike();
+        } else {
+          soundEngine.playUiClick();
+        }
       } else if (msg.type === 'combat:explosion') {
         const w = getWeaponById(msg.weaponId);
         soundEngine.playExplosion(w.category === 'flash');
@@ -1181,6 +1429,10 @@ export class BlockfrontEngine {
         this.playerVel.z += msg.vz;
         this.grounded = false;
       } else if (msg.type === 'combat:kill') {
+        if (msg.event.victimId === this.localPlayerId) {
+          this.killStreak = 0;
+          this.streakKills = 0;
+        }
         this.killFeed = [...this.killFeed.slice(-4), msg.event];
         if (
           msg.event.victimId === this.localPlayerId &&
@@ -1248,8 +1500,34 @@ export class BlockfrontEngine {
     this.winnerTeam = snap.winnerTeam;
     this.roundReason = snap.roundReason;
     this.killFeed = snap.killFeed;
-    this.kothHill = snap.kothHill ?? null;
+      this.kothHill = snap.kothHill ?? null;
     this.updateKothVisual(this.kothHill);
+    const perfNow = performance.now();
+    const toPerfTime = (epochMs?: number) => (epochMs && epochMs > snap.serverTime ? perfNow + (epochMs - snap.serverTime) : 0);
+    this.onlineUavUntilBlue = toPerfTime(snap.uavUntilBlue);
+    this.onlineUavUntilRed = toPerfTime(snap.uavUntilRed);
+    this.onlineUavUntilSelf = toPerfTime(snap.uavUntilPlayers?.[this.localPlayerId]);
+
+    // Reconcile destroyed cover blocks
+    if (snap.destroyedBlocks) {
+      const serverDestroyed = new Set(snap.destroyedBlocks);
+      for (const bid of serverDestroyed) {
+        if (!this.destroyedBlockIds.has(bid)) {
+          const mesh = this.blockMeshes.get(bid);
+          const pos = mesh ? mesh.position : _vec3A.set(0, 1, 0);
+          this.markBlockDestroyed(bid, pos.x, pos.y, pos.z);
+        }
+      }
+      if (snap.destroyedBlocks.length === 0 && this.destroyedBlockIds.size > 0) {
+        this.restoreDestructibleBlocks();
+      }
+    }
+    const normalizedOrbitals = (snap.orbitalStrikes ?? []).map((o) => ({
+      ...o,
+      impactAt: perfNow + (o.impactAt - snap.serverTime),
+      expiresAt: perfNow + (o.expiresAt - snap.serverTime),
+    }));
+    this.syncTurretAndOrbitalVisuals(snap.turrets ?? [], normalizedOrbitals);
 
     const me = snap.players.find((p) => p.id === this.localPlayerId);
     if (me) {
@@ -1277,6 +1555,8 @@ export class BlockfrontEngine {
         this.killcamActive = false;
         this.spectatorTargetId = null;
         this.spectatorFreeCam = false;
+        this.grappleActive = false;
+        this.wallRunning = false;
         this.playerPos.set(me.x, me.y, me.z);
         this.playerVel.set(0, 0, 0);
         this.yaw = me.yaw;
@@ -1313,7 +1593,7 @@ export class BlockfrontEngine {
         entry.targetYaw = p.yaw;
         entry.state = p;
         if (entry.rig.currentWeaponId !== p.weaponId) {
-          this.swapRigWeapon(entry.rig, p.weaponId);
+          this.swapRigWeapon(entry.rig, p.weaponId, p.attachments?.[p.weaponId]);
         }
       }
       if (!this.killcamActive) {
@@ -1353,11 +1633,11 @@ export class BlockfrontEngine {
     }
   }
 
-  private swapRigWeapon(rig: CharacterRig, weaponId: string) {
+  private swapRigWeapon(rig: CharacterRig, weaponId: string, attachments?: Partial<WeaponAttachmentSelection>) {
     while (rig.weaponMount.children.length > 0) {
       rig.weaponMount.remove(rig.weaponMount.children[0]);
     }
-    const built = buildWeaponModel(getWeaponById(weaponId), undefined, this.matLib);
+    const built = buildWeaponModel(getWeaponById(weaponId), undefined, this.matLib, attachments);
     rig.weaponMount.add(built.group);
     rig.currentWeaponId = weaponId;
   }
@@ -1369,6 +1649,25 @@ export class BlockfrontEngine {
     this.bots = [];
     this.remoteRigs.clear();
     this.localProjectiles = [];
+    this.localTurrets = [];
+    this.localOrbitalStrikes = [];
+    this.botGunfireAt.clear();
+    this.onlineGunfireAt.clear();
+    for (const entry of this.turretRigs.values()) {
+      this.fxGroup.remove(entry.rig.root);
+    }
+    this.turretRigs.clear();
+    for (const om of this.orbitalMeshes.values()) {
+      this.fxGroup.remove(om.ring, om.beam);
+      om.ring.geometry.dispose();
+      om.beam.geometry.dispose();
+    }
+    this.orbitalMeshes.clear();
+    if (this.grappleLine) {
+      this.fxGroup.remove(this.grappleLine);
+      this.grappleLine.geometry.dispose();
+      this.grappleLine = null;
+    }
     for (const m of this.projectileMeshes.values()) {
       this.fxGroup.remove(m);
       m.geometry.dispose();
@@ -1450,15 +1749,23 @@ export class BlockfrontEngine {
     centerLine.position.y = 0.025;
     this.arenaGroup.add(centerLine);
 
-    // Build all parametric arena blocks
+    // Build all parametric arena blocks (with tracked destructible cover crates)
+    this.blockMeshes.clear();
+    this.blockHp.clear();
+    this.destroyedBlockIds.clear();
     for (const b of this.arena.blocks) {
       const geo = new THREE.BoxGeometry(b.w, b.h, b.d);
       const baseMat = this.matLib.getBlockMaterial(b.mat);
-      const mesh = new THREE.Mesh(geo, baseMat);
+      const mat = b.destructible ? baseMat.clone() : baseMat;
+      const mesh = new THREE.Mesh(geo, mat);
       mesh.position.set(b.x, b.y + b.h / 2, b.z);
       mesh.castShadow = b.collidable !== false;
       mesh.receiveShadow = true;
       this.arenaGroup.add(mesh);
+      if (b.destructible && b.id) {
+        this.blockMeshes.set(b.id, mesh);
+        this.blockHp.set(b.id, b.maxHp ?? 95);
+      }
     }
   }
 
@@ -1591,6 +1898,74 @@ export class BlockfrontEngine {
     });
   }
 
+  private restoreDestructibleBlocks() {
+    this.destroyedBlockIds.clear();
+    for (const b of this.arena.blocks) {
+      if (!b.destructible || !b.id) continue;
+      this.blockHp.set(b.id, b.maxHp ?? 95);
+      const mesh = this.blockMeshes.get(b.id);
+      if (mesh) {
+        mesh.visible = true;
+        const mat = mesh.material as THREE.MeshStandardMaterial;
+        mat.color.setHex(0xffffff);
+        mat.emissive.setHex(0x000000);
+      }
+    }
+  }
+
+  private markBlockDestroyed(blockId: string, x: number, y: number, z: number) {
+    if (this.destroyedBlockIds.has(blockId)) return;
+    this.destroyedBlockIds.add(blockId);
+    const mesh = this.blockMeshes.get(blockId);
+    if (mesh) {
+      mesh.visible = false;
+      x = mesh.position.x;
+      y = mesh.position.y;
+      z = mesh.position.z;
+    }
+    soundEngine.playCrateDamage(true);
+    const now = performance.now();
+    for (let i = 0; i < 10; i++) {
+      const shard = new THREE.Mesh(
+        new THREE.BoxGeometry(0.24, 0.24, 0.24),
+        new THREE.MeshBasicMaterial({ color: i % 2 === 0 ? 0xb45309 : 0x78350f, transparent: true, opacity: 0.95 })
+      );
+      shard.position.set(
+        x + (Math.random() - 0.5) * 0.8,
+        y + (Math.random() - 0.5) * 0.6,
+        z + (Math.random() - 0.5) * 0.8
+      );
+      this.fxGroup.add(shard);
+      this.bursts.push({
+        mesh: shard,
+        vel: new THREE.Vector3((Math.random() - 0.5) * 6, 2.2 + Math.random() * 4, (Math.random() - 0.5) * 6),
+        expiresAt: now + 450 + Math.random() * 180,
+        scaleRate: -1.1,
+      });
+    }
+  }
+
+  private damageDestructibleBlock(blockId: string, dmg: number, hitPt: THREE.Vector3) {
+    if (this.engineMode === 'online') return; // Server broadcasts blockDestroyed authoritatively
+    if (this.destroyedBlockIds.has(blockId)) return;
+    const prev = this.blockHp.get(blockId) ?? 95;
+    const next = Math.max(0, prev - Math.round(dmg));
+    this.blockHp.set(blockId, next);
+    const mesh = this.blockMeshes.get(blockId);
+    if (next <= 0) {
+      this.markBlockDestroyed(blockId, hitPt.x, hitPt.y, hitPt.z);
+    } else {
+      soundEngine.playCrateDamage(false);
+      this.spawnImpactSpark(hitPt, 0xd97706);
+      if (mesh) {
+        const b = this.arena.blocks.find((blk) => blk.id === blockId);
+        const ratio = next / Math.max(1, b?.maxHp ?? 95);
+        const mat = mesh.material as THREE.MeshStandardMaterial;
+        mat.color.setRGB(0.55 + ratio * 0.45, 0.45 + ratio * 0.55, 0.4 + ratio * 0.6);
+      }
+    }
+  }
+
   private resetPracticeRound() {
     const sp = this.arena.spawnsBlue[0];
     this.playerPos.set(sp.x, sp.y, sp.z);
@@ -1601,6 +1976,8 @@ export class BlockfrontEngine {
     this.alive = true;
     this.reloading = false;
     this.sliding = false;
+    this.wallRunning = false;
+    this.grappleActive = false;
     this.ads = false;
     this.adsToggle = false;
     this.scopeZoomIndex = 0;
@@ -1610,6 +1987,7 @@ export class BlockfrontEngine {
     this.spectatorFreeCam = false;
     this.replayBuffer = [];
     this.replayShots = [];
+    this.restoreDestructibleBlocks();
     this.resetRoundAmmo();
     this.localProjectiles = [];
     for (const m of this.projectileMeshes.values()) {
@@ -1645,7 +2023,12 @@ export class BlockfrontEngine {
 
   private resetRoundAmmo() {
     (['primary', 'secondary', 'melee', 'utility'] as WeaponSlot[]).forEach((slot) => {
-      const w = getWeaponById(this.loadout[slot]);
+      const base = getWeaponById(this.loadout[slot]);
+      const w = resolveWeaponWithAttachments(
+        base,
+        getWeaponAttachments(base.id, this.weaponAttachments),
+        this.perks
+      );
       this.slotAmmo[slot] = w.magSize;
       this.slotReserve[slot] = w.reserveAmmo;
     });
@@ -1653,14 +2036,18 @@ export class BlockfrontEngine {
     this.reloadElapsed = 0;
   }
 
-  private getActiveWeapon(): WeaponSpec {
-    if (this.engineMode === 'hub' && this.hubTestWeaponId) {
-      return getWeaponById(this.hubTestWeaponId);
-    }
-    if (this.matchMode === 'gun-game' && this.gunGameOverrideId) {
-      return getWeaponById(this.gunGameOverrideId);
-    }
-    return getWeaponById(this.loadout[this.activeSlot]);
+  private getActiveWeapon(): ResolvedWeaponStats {
+    const base =
+      this.engineMode === 'hub' && this.hubTestWeaponId
+        ? getWeaponById(this.hubTestWeaponId)
+        : this.matchMode === 'gun-game' && this.gunGameOverrideId
+        ? getWeaponById(this.gunGameOverrideId)
+        : getWeaponById(this.loadout[this.activeSlot]);
+    return resolveWeaponWithAttachments(
+      base,
+      getWeaponAttachments(base.id, this.weaponAttachments),
+      this.perks
+    );
   }
 
   public equipSlot(slot: WeaponSlot, instant = false) {
@@ -1690,7 +2077,8 @@ export class BlockfrontEngine {
     }
     const w = this.getActiveWeapon();
     const s = getSkinById(this.skins[this.activeSlot]);
-    const built = buildWeaponModel(w, s, this.matLib);
+    const att = this.matchMode === 'gun-game' ? undefined : getWeaponAttachments(w.id, this.weaponAttachments);
+    const built = buildWeaponModel(w, s, this.matLib, att);
     this.currentWeaponObj = built.group;
     this.muzzleLocalOffset.copy(built.muzzleOffset);
     this.adsLocalOffset.copy(built.adsOffset);
@@ -1762,7 +2150,7 @@ export class BlockfrontEngine {
     this.recoilPitch += w.recoilPitch * (this.ads ? 0.7 : 1.0);
     this.recoilYaw += (Math.random() - 0.5) * w.recoilYaw * 2 * (this.ads ? 0.65 : 1.0);
 
-    soundEngine.playShot(w.category);
+    soundEngine.playShot(w.category, false, w.suppressed);
 
     // Compute world ray origin & dir from camera
     this.camera.getWorldDirection(_dirVec);
@@ -1816,7 +2204,7 @@ export class BlockfrontEngine {
         this.projectileMeshes.set(id, mesh);
       } else if (this.engineMode === 'hub' && this.hubHandle) {
         // In hub shooting range, treat explosive shots as immediate splash tracers against dummies
-        const wallDist = raycastArena(this.arena, origin[0], origin[1], origin[2], dir[0], dir[1], dir[2], w.range) ?? w.range;
+        const wallDist = raycastArena(this.arena, origin[0], origin[1], origin[2], dir[0], dir[1], dir[2], w.range, this.destroyedBlockIds) ?? w.range;
         _vec3B.set(origin[0] + dir[0] * wallDist, origin[1] + dir[1] * wallDist, origin[2] + dir[2] * wallDist);
         this.spawnTracer(_vec3A, _vec3B, 0xf97316);
         this.spawnExplosionVisual(_vec3B, w.blastRadius ?? 5.5, 0xf97316);
@@ -1847,7 +2235,7 @@ export class BlockfrontEngine {
 
     if (this.engineMode === 'online') {
       // Optimistic local tracer + server-authoritative hit check
-      const wallDist = raycastArena(this.arena, origin[0], origin[1], origin[2], dir[0], dir[1], dir[2], w.range) ?? w.range;
+      const wallDist = raycastArena(this.arena, origin[0], origin[1], origin[2], dir[0], dir[1], dir[2], w.range, this.destroyedBlockIds) ?? w.range;
       _vec3B.set(origin[0] + dir[0] * wallDist, origin[1] + dir[1] * wallDist, origin[2] + dir[2] * wallDist);
       this.spawnTracer(_vec3A, _vec3B, 0xfef08a);
 
@@ -1860,7 +2248,8 @@ export class BlockfrontEngine {
         ads: this.ads,
       });
     } else if (this.engineMode === 'practice') {
-      const spread = this.ads ? w.spreadAds : w.spreadHip;
+      const airSpreadScale = !this.grounded && this.perks.handling !== 'steady-aim' ? 1.35 : 1.0;
+      const spread = (this.ads ? w.spreadAds : w.spreadHip) * airSpreadScale;
       for (let pel = 0; pel < w.pellets; pel++) {
         const sdx = dir[0] + (Math.random() - 0.5) * spread * 2;
         const sdy = dir[1] + (Math.random() - 0.5) * spread * 2;
@@ -1870,7 +2259,8 @@ export class BlockfrontEngine {
         const ndy = sdy / sl;
         const ndz = sdz / sl;
 
-        const wallDist = raycastArena(this.arena, origin[0], origin[1], origin[2], ndx, ndy, ndz, w.range) ?? w.range;
+        const wallHit = raycastArenaDetailed(this.arena, origin[0], origin[1], origin[2], ndx, ndy, ndz, w.range, this.destroyedBlockIds);
+        const wallDist = wallHit ? wallHit.dist : w.range;
         let bestBot: LocalBot | null = null;
         let bestDist = wallDist;
         let bestHead = false;
@@ -1894,6 +2284,9 @@ export class BlockfrontEngine {
         if (bestBot) {
           const dmg = computeWeaponDamage(w, bestDist, bestHead);
           this.damagePracticeBot(bestBot, dmg, bestHead, w.name, _vec3B);
+        } else if (wallHit?.block?.destructible && wallHit.block.id) {
+          const dmg = computeWeaponDamage(w, wallHit.dist, false) * w.coverDamageMult;
+          this.damageDestructibleBlock(wallHit.block.id, dmg, _vec3B);
         } else {
           this.spawnImpactSpark(_vec3B, 0xe2e8f0);
         }
@@ -1909,7 +2302,7 @@ export class BlockfrontEngine {
         const ndy = sdy / sl;
         const ndz = sdz / sl;
 
-        const wallDist = raycastArena(this.arena, origin[0], origin[1], origin[2], ndx, ndy, ndz, w.range) ?? w.range;
+        const wallDist = raycastArena(this.arena, origin[0], origin[1], origin[2], ndx, ndy, ndz, w.range, this.destroyedBlockIds) ?? w.range;
         let bestDummy = null;
         let bestDist = wallDist;
         let bestHead = false;
@@ -2192,6 +2585,9 @@ export class BlockfrontEngine {
       if (headshot) this.localHeadshots += 1;
       this.recordWeaponMetric(activeW.id, { kills: 1, headshots: headshot ? 1 : 0, damage: actual });
       this.recordKillStreak();
+      if (this.perks.survivor === 'quick-fix' && this.alive) {
+        this.hp = Math.min(MAX_PLAYER_HP, this.hp + 45);
+      }
       this.spawnFinisherEffect(hitPt, this.equippedFinisherId);
       soundEngine.playElimination();
       this.killFeed = [
@@ -2241,9 +2637,17 @@ export class BlockfrontEngine {
     }
   }
 
-  private damageLocalPracticePlayer(dmg: number, attackerPos: THREE.Vector3, attacker: LocalBot | null, weaponName: string, headshot: boolean) {
+  private damageLocalPracticePlayer(
+    dmg: number,
+    attackerPos: THREE.Vector3,
+    attacker: LocalBot | null,
+    weaponName: string,
+    headshot: boolean,
+    isExplosive = false
+  ) {
     if (!this.alive || (this.phase !== 'playing' && this.phase !== 'sudden-death')) return;
-    const actual = Math.min(this.hp, Math.max(1, Math.round(dmg)));
+    const scale = isExplosive && this.perks.survivor === 'flak-jacket' ? 0.65 : 1.0;
+    const actual = Math.min(this.hp, Math.max(1, Math.round(dmg * scale)));
     this.hp -= actual;
     this.hurtAt = performance.now();
     const dx = attackerPos.x - this.playerPos.x;
@@ -2257,6 +2661,9 @@ export class BlockfrontEngine {
       this.alive = false;
       this.recordReplayFrame(performance.now());
       this.killStreak = 0;
+      this.streakKills = 0;
+      this.grappleActive = false;
+      this.wallRunning = false;
       this.localDeaths += 1;
       if (attacker) {
         attacker.kills += 1;
@@ -2322,12 +2729,24 @@ export class BlockfrontEngine {
 
   private recordKillStreak() {
     this.killStreak += 1;
-    this.killStreakAt = performance.now();
+    this.streakKills += 1;
+    const now = performance.now();
+    this.killStreakAt = now;
     if (this.killStreak === 2) this.killStreakLabel = 'DOUBLE KILL';
     else if (this.killStreak === 3) this.killStreakLabel = 'TRIPLE KILL';
     else if (this.killStreak === 4) this.killStreakLabel = 'RAMPAGE';
     else if (this.killStreak >= 5) this.killStreakLabel = `${this.killStreak}× UNSTOPPABLE`;
     else this.killStreakLabel = '';
+
+    for (const s of SCORESTREAKS) {
+      if (this.streakKills >= getStreakCost(s.id, this.perks) && !this.unlockedStreaks.has(s.id)) {
+        this.unlockedStreaks.add(s.id);
+        this.killStreakLabel = `[${s.keyHint}] ${s.name.toUpperCase()} READY`;
+        this.killStreakAt = now;
+        soundEngine.playUavPing();
+      }
+    }
+
     if (this.killStreak >= 2) {
       soundEngine.playKillStreak(this.killStreak);
     }
@@ -2610,7 +3029,8 @@ export class BlockfrontEngine {
       const hasLos = hasLineOfSight(
         this.arena,
         bot.pos.x, bot.pos.y + PLAYER_EYE_HEIGHT, bot.pos.z,
-        targetPos.x, targetPos.y + 1.25, targetPos.z
+        targetPos.x, targetPos.y + 1.25, targetPos.z,
+        this.destroyedBlockIds
       );
 
       bot.strafeTimer -= dt;
@@ -2632,7 +3052,7 @@ export class BlockfrontEngine {
       bot.vel.z = (nz / nl) * speed;
       bot.vel.y -= 22 * dt;
 
-      const res = resolvePlayerPhysics(this.arena, bot.pos, bot.vel, dt);
+      const res = resolvePlayerPhysics(this.arena, bot.pos, bot.vel, dt, PLAYER_RADIUS, undefined, undefined, this.destroyedBlockIds);
       bot.grounded = res.grounded;
 
       // Animate rig
@@ -2652,6 +3072,7 @@ export class BlockfrontEngine {
       bot.fireTimer -= dt;
       if (hasLos && bot.fireTimer <= 0 && dist < 48) {
         bot.fireTimer = fireInterval * (0.85 + Math.random() * 0.45);
+        this.botGunfireAt.set(bot.id, performance.now());
         const w = getWeaponById(bot.weaponId);
         const oy = bot.pos.y + PLAYER_EYE_HEIGHT;
         const ty = targetPos.y + (targetCrouch ? 0.95 : 1.25);
@@ -2741,12 +3162,140 @@ export class BlockfrontEngine {
     }
   }
 
+  private updatePracticeScorestreaks(dt: number, now: number) {
+    // 1. Update local Sentry Auto-Turrets
+    for (let i = this.localTurrets.length - 1; i >= 0; i--) {
+      const t = this.localTurrets[i];
+      if (t.hp <= 0 || now >= t.expiresAt) {
+        this.localTurrets.splice(i, 1);
+        continue;
+      }
+      let bestBot: LocalBot | null = null;
+      let bestDist = 34;
+      for (const b of this.bots) {
+        if (!b.alive || !this.isOpposingTeam(t.team, t.ownerId, b.team, b.id)) continue;
+        const d = Math.hypot(b.pos.x - t.x, b.pos.y + 1.0 - (t.y + 0.8), b.pos.z - t.z);
+        if (d < bestDist && hasLineOfSight(this.arena, t.x, t.y + 0.82, t.z, b.pos.x, b.pos.y + 1.15, b.pos.z, this.destroyedBlockIds)) {
+          bestDist = d;
+          bestBot = b;
+        }
+      }
+      const rigEntry = this.turretRigs.get(t.id);
+      if (bestBot) {
+        const dx = bestBot.pos.x - t.x;
+        const dz = bestBot.pos.z - t.z;
+        t.yaw = Math.atan2(-dx, -dz);
+        const lastShot = rigEntry?.lastFireAt ?? 0;
+        if (now - lastShot >= 320) {
+          if (rigEntry) rigEntry.lastFireAt = now;
+          soundEngine.playTurretShot();
+          const startPt = new THREE.Vector3(t.x, t.y + 0.8, t.z);
+          const endPt = new THREE.Vector3(bestBot.pos.x, bestBot.pos.y + 1.15, bestBot.pos.z);
+          this.spawnTracer(startPt, endPt, 0xf59e0b);
+          this.damagePracticeBot(bestBot, 16, false, 'Sentry Turret', endPt);
+        }
+      } else {
+        t.yaw += dt * 1.1;
+      }
+    }
+
+    // 2. Update Orbital Sky Strikes
+    for (let i = this.localOrbitalStrikes.length - 1; i >= 0; i--) {
+      const s = this.localOrbitalStrikes[i];
+      if (!s.detonated && now >= s.impactAt) {
+        s.detonated = true;
+        soundEngine.playOrbitalStrike();
+        const pos = new THREE.Vector3(s.x, s.y + 0.5, s.z);
+        this.spawnExplosionVisual(pos, 8.5, 0xef4444);
+        const radius = 8.5 * (this.perks.handling === 'demolitionist' ? 1.18 : 1);
+        for (const bot of this.bots) {
+          if (!bot.alive || !this.isOpposingTeam(s.team, s.ownerId, bot.team, bot.id)) continue;
+          const d = Math.hypot(bot.pos.x - s.x, bot.pos.y + 0.9 - s.y, bot.pos.z - s.z);
+          if (d <= radius) {
+            const dmg = 140 * (0.35 + 0.65 * (1 - d / radius));
+            this.damagePracticeBot(bot, dmg, false, 'Orbital Strike', bot.pos.clone().add(new THREE.Vector3(0, 1.1, 0)));
+          }
+        }
+        // Shatter nearby destructible crates
+        for (const b of this.arena.blocks) {
+          if (!b.destructible || !b.id || this.destroyedBlockIds.has(b.id)) continue;
+          if (Math.hypot(b.x - s.x, b.z - s.z) <= radius + 1) {
+            this.damageDestructibleBlock(b.id, 180, new THREE.Vector3(b.x, b.y + b.h / 2, b.z));
+          }
+        }
+      }
+      if (now >= s.expiresAt) {
+        this.localOrbitalStrikes.splice(i, 1);
+      }
+    }
+
+    this.syncTurretAndOrbitalVisuals(this.localTurrets, this.localOrbitalStrikes);
+  }
+
+  private syncTurretAndOrbitalVisuals(turrets: TurretState[], orbitals: OrbitalStrikeState[]) {
+    const seenT = new Set<string>();
+    for (const t of turrets) {
+      seenT.add(t.id);
+      let entry = this.turretRigs.get(t.id);
+      if (!entry) {
+        const rig = buildTurretRig(t.team);
+        rig.root.position.set(t.x, t.y, t.z);
+        this.fxGroup.add(rig.root);
+        entry = { rig, lastFireAt: 0 };
+        this.turretRigs.set(t.id, entry);
+      }
+      entry.rig.root.position.set(t.x, t.y, t.z);
+      entry.rig.head.rotation.y = t.yaw;
+    }
+    for (const [id, entry] of this.turretRigs.entries()) {
+      if (!seenT.has(id)) {
+        this.fxGroup.remove(entry.rig.root);
+        this.turretRigs.delete(id);
+      }
+    }
+
+    const seenO = new Set<string>();
+    const now = performance.now();
+    for (const o of orbitals) {
+      seenO.add(o.id);
+      let om = this.orbitalMeshes.get(o.id);
+      if (!om) {
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(1.2, 7.8, 32),
+          new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.45, side: THREE.DoubleSide })
+        );
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.set(o.x, o.y + 0.12, o.z);
+        const beam = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.45, 0.45, 42, 16, 1, true),
+          new THREE.MeshBasicMaterial({ color: 0xfca5a5, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false })
+        );
+        beam.position.set(o.x, o.y + 21, o.z);
+        this.fxGroup.add(ring, beam);
+        om = { ring, beam };
+        this.orbitalMeshes.set(o.id, om);
+      }
+      const impacted = now >= o.impactAt;
+      om.beam.scale.set(impacted ? 5.2 : 0.4, 1, impacted ? 5.2 : 0.4);
+      (om.beam.material as THREE.MeshBasicMaterial).opacity = impacted ? 0.8 : 0.25;
+      (om.ring.material as THREE.MeshBasicMaterial).opacity = impacted ? 0.2 : 0.45 + Math.sin(now * 0.02) * 0.2;
+    }
+    for (const [id, om] of this.orbitalMeshes.entries()) {
+      if (!seenO.has(id)) {
+        this.fxGroup.remove(om.ring, om.beam);
+        om.ring.geometry.dispose();
+        om.beam.geometry.dispose();
+        this.orbitalMeshes.delete(id);
+      }
+    }
+  }
+
   private updateLocalProjectiles(dt: number, now: number) {
     for (let i = this.localProjectiles.length - 1; i >= 0; i--) {
       const p = this.localProjectiles[i];
       const pos = { x: p.x, y: p.y, z: p.z };
       const vel = { x: p.vx, y: p.vy, z: p.vz };
-      stepProjectile(this.arena, pos, vel, dt);
+      stepProjectile(this.arena, pos, vel, dt, 0.22, this.destroyedBlockIds);
       p.x = pos.x; p.y = pos.y; p.z = pos.z;
       p.vx = vel.x; p.vy = vel.y; p.vz = vel.z;
       const mesh = this.projectileMeshes.get(p.id);
@@ -2765,7 +3314,7 @@ export class BlockfrontEngine {
           this.projectileMeshes.delete(p.id);
         }
         const w = getWeaponById(p.weaponId);
-        const radius = w.blastRadius ?? 6.5;
+        const radius = (w.blastRadius ?? 6.5) * (this.perks.handling === 'demolitionist' ? 1.18 : 1);
         soundEngine.playExplosion(w.category === 'flash');
         this.spawnExplosionVisual(new THREE.Vector3(p.x, p.y, p.z), radius, w.category === 'flash' ? 0xffffff : 0xf97316);
 
@@ -2782,6 +3331,18 @@ export class BlockfrontEngine {
             this.playerVel.y = Math.max(this.playerVel.y, boost * 0.72);
             this.playerVel.z += dz * inv * boost * 0.9;
             this.grounded = false;
+          }
+        }
+
+        // Shatter destructible cover crates in blast radius
+        if (w.damage > 0) {
+          const coverDmg = w.damage * (this.perks.handling === 'demolitionist' ? 1.85 : 1.1);
+          for (const b of this.arena.blocks) {
+            if (!b.destructible || !b.id || this.destroyedBlockIds.has(b.id)) continue;
+            const bd = Math.hypot(b.x - p.x, b.y + b.h / 2 - p.y, b.z - p.z);
+            if (bd <= radius + 0.8) {
+              this.damageDestructibleBlock(b.id, coverDmg * (1 - bd / (radius + 1.2)), new THREE.Vector3(b.x, b.y + b.h / 2, b.z));
+            }
           }
         }
 
@@ -2856,6 +3417,8 @@ export class BlockfrontEngine {
     const wantsCrouch = this.keys.has('KeyC') || this.keys.has('ControlLeft');
 
     this.slideCooldown = Math.max(0, this.slideCooldown - dt);
+    this.wallRunCooldown = Math.max(0, this.wallRunCooldown - dt);
+    this.grappleCooldown = Math.max(0, this.grappleCooldown - dt);
 
     // Camera-basis horizontal forward & right
     const sinY = Math.sin(this.yaw);
@@ -2866,6 +3429,25 @@ export class BlockfrontEngine {
     const normX = wishLen > 0 ? wishX / wishLen : 0;
     const normZ = wishLen > 0 ? wishZ / wishLen : 0;
 
+    // Active Grapple Hook Tether Physics
+    if (this.grappleActive) {
+      this.grappleTimer -= dt;
+      const toX = this.grappleAnchor.x - this.playerPos.x;
+      const toY = this.grappleAnchor.y - (this.playerPos.y + 1.1);
+      const toZ = this.grappleAnchor.z - this.playerPos.z;
+      const dist = Math.hypot(toX, toY, toZ);
+      if (dist < 1.95 || this.grappleTimer <= 0 || this.keys.has('Space')) {
+        this.grappleActive = false;
+        this.playerVel.y = Math.max(this.playerVel.y, this.keys.has('Space') ? 7.8 : 4.8);
+        if (this.keys.has('Space')) soundEngine.playJump();
+      } else {
+        const pullSpd = 25.5;
+        this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, (toX / dist) * pullSpd, 14, dt);
+        this.playerVel.y = THREE.MathUtils.damp(this.playerVel.y, (toY / dist) * pullSpd + 2.4, 14, dt);
+        this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, (toZ / dist) * pullSpd, 14, dt);
+      }
+    }
+
     // Trigger slide when pressing crouch while sprinting or moving quickly on ground
     const curHorizPre = Math.hypot(this.playerVel.x, this.playerVel.z);
     if (
@@ -2873,10 +3455,11 @@ export class BlockfrontEngine {
       (wantsSprint || curHorizPre >= 7.8) &&
       this.grounded &&
       !this.sliding &&
+      !this.grappleActive &&
       this.slideCooldown <= 0 &&
       wishLen > 0.1
     ) {
-      const startSpd = Math.min(30, Math.max(18.2, curHorizPre * 1.15));
+      const startSpd = Math.min(31, Math.max(18.2, curHorizPre * 1.15));
       this.sliding = true;
       this.virtualSlide = false;
       this.slideTimer = 0.68;
@@ -2887,54 +3470,125 @@ export class BlockfrontEngine {
       soundEngine.playSlide();
     }
 
-    if (this.sliding) {
-      this.slideTimer -= dt;
-      this.crouching = true;
-      // Gentle steering & low flat-ground friction so slides glide fast
-      this.playerVel.x = this.playerVel.x * Math.pow(0.54, dt) + normX * 4.5 * dt;
-      this.playerVel.z = this.playerVel.z * Math.pow(0.54, dt) + normZ * 4.5 * dt;
-      if (wantsCrouch) {
+    if (!this.grappleActive) {
+      if (this.sliding) {
+        this.slideTimer -= dt;
+        this.crouching = true;
+        // Gentle steering & low flat-ground friction so slides glide fast
+        this.playerVel.x = this.playerVel.x * Math.pow(0.54, dt) + normX * 4.5 * dt;
+        this.playerVel.z = this.playerVel.z * Math.pow(0.54, dt) + normZ * 4.5 * dt;
+        if (wantsCrouch) {
+          this.virtualSlide = false;
+        }
+        if (this.slideTimer <= 0 || (!wantsCrouch && !this.virtualSlide)) {
+          this.sliding = false;
+          this.virtualSlide = false;
+        }
+      } else {
         this.virtualSlide = false;
+        this.crouching = wantsCrouch;
+        this.sprinting = wantsSprint && !this.crouching;
+        const w = this.getActiveWeapon();
+        const boostMult = performance.now() < this.speedBoostUntil ? 1.32 : 1.0;
+        const baseSpeed = 7.4 * w.moveSpeedMult * boostMult;
+        const targetSpeed = this.crouching ? baseSpeed * 0.56 : this.sprinting ? baseSpeed * 1.32 : this.ads ? baseSpeed * 0.76 : baseSpeed;
+        const accel = this.grounded ? 14 : 5.2;
+        this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, normX * targetSpeed, accel, dt);
+        this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, normZ * targetSpeed, accel, dt);
       }
-      if (this.slideTimer <= 0 || (!wantsCrouch && !this.virtualSlide)) {
-        this.sliding = false;
-        this.virtualSlide = false;
+    }
+
+    // Wall-Run detection & physics while airborne next to vertical surfaces (>= 1.8m tall)
+    if (!this.grounded && !this.grappleActive && !this.sliding && this.wallRunCooldown <= 0 && forwardInput > 0.2) {
+      const rightX = cosY;
+      const rightZ = -sinY;
+      const probeDist = PLAYER_RADIUS + 0.65;
+      const probeY = this.playerPos.y + 1.05;
+      const hitR = raycastArenaDetailed(this.arena, this.playerPos.x, probeY, this.playerPos.z, rightX, 0, rightZ, probeDist, this.destroyedBlockIds);
+      const hitL = raycastArenaDetailed(this.arena, this.playerPos.x, probeY, this.playerPos.z, -rightX, 0, -rightZ, probeDist, this.destroyedBlockIds);
+
+      const validHit = (h: ReturnType<typeof raycastArenaDetailed>) =>
+        h && h.block && h.block.h >= 1.8 && h.block.y + h.block.h >= this.playerPos.y + 0.6 && Math.abs(h.ny) < 0.2;
+
+      const chosen = validHit(hitR) ? { hit: hitR!, side: -1 } : validHit(hitL) ? { hit: hitL!, side: 1 } : null;
+      if (chosen && (this.wallRunning || curHorizPre >= 4.2)) {
+        if (!this.wallRunning) {
+          this.wallRunTimer = 1.65;
+          this.wallRunStepTimer = 0.05;
+        }
+        this.wallRunTimer -= dt;
+        if (this.wallRunTimer > 0) {
+          this.wallRunning = true;
+          this.wallNormal.set(chosen.hit.nx, 0, chosen.hit.nz);
+          this.wallSideSign = chosen.side;
+          // Tangent along wall matching look direction
+          const tx = -this.wallNormal.z;
+          const tz = this.wallNormal.x;
+          const fwdX = -sinY;
+          const fwdZ = -cosY;
+          const sign = tx * fwdX + tz * fwdZ >= 0 ? 1 : -1;
+          const wallSpd = this.perks.mobility === 'lightweight' ? 14.8 : 13.5;
+          this.playerVel.x = tx * sign * wallSpd - this.wallNormal.x * 1.4;
+          this.playerVel.z = tz * sign * wallSpd - this.wallNormal.z * 1.4;
+          this.playerVel.y = Math.max(this.playerVel.y, -1.4);
+          this.wallRunStepTimer -= dt;
+          if (this.wallRunStepTimer <= 0) {
+            this.wallRunStepTimer = 0.22;
+            soundEngine.playWallRunStep();
+          }
+        } else {
+          this.wallRunning = false;
+        }
+      } else {
+        this.wallRunning = false;
       }
     } else {
-      this.virtualSlide = false;
-      this.crouching = wantsCrouch;
-      this.sprinting = wantsSprint && !this.crouching;
-      const w = this.getActiveWeapon();
-      const boostMult = performance.now() < this.speedBoostUntil ? 1.32 : 1.0;
-      const baseSpeed = 7.4 * w.moveSpeedMult * boostMult;
-      const targetSpeed = this.crouching ? baseSpeed * 0.56 : this.sprinting ? baseSpeed * 1.32 : this.ads ? baseSpeed * 0.76 : baseSpeed;
-      const accel = this.grounded ? 14 : 5.2;
-      this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, normX * targetSpeed, accel, dt);
-      this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, normZ * targetSpeed, accel, dt);
+      this.wallRunning = false;
     }
 
-    // Jump (including enhanced RIVALS slide-cancel superjump momentum boost!)
-    if (this.keys.has('Space') && this.grounded) {
-      this.playerVel.y = this.sliding ? 9.5 : 8.4;
-      this.grounded = false;
-      if (this.sliding) {
-        const curSpd = Math.hypot(this.playerVel.x, this.playerVel.z);
-        const launchSpd = Math.min(35, Math.max(19.5, curSpd * 1.1));
-        const dLen = curSpd > 0.2 ? curSpd : 1;
-        const dx = curSpd > 0.2 ? this.playerVel.x / dLen : this.slideDir.x;
-        const dz = curSpd > 0.2 ? this.playerVel.z / dLen : this.slideDir.z;
-        this.playerVel.x = dx * launchSpd;
-        this.playerVel.z = dz * launchSpd;
-        this.sliding = false;
-        this.virtualSlide = false;
+    // Jump (including Wall-Kick leap + enhanced RIVALS slide-cancel superjump momentum boost!)
+    if (this.keys.has('Space')) {
+      if (this.wallRunning) {
+        const kickSpd = this.perks.mobility === 'lightweight' ? 12.6 : 11.4;
+        this.playerVel.x = this.wallNormal.x * 8.4 + -sinY * kickSpd;
+        this.playerVel.z = this.wallNormal.z * 8.4 + -cosY * kickSpd;
+        this.playerVel.y = 9.2;
+        this.wallRunning = false;
+        this.wallRunCooldown = 0.28;
+        soundEngine.playJump();
+      } else if (this.grounded) {
+        this.playerVel.y = this.sliding ? 9.5 : 8.4;
+        this.grounded = false;
+        if (this.sliding) {
+          const curSpd = Math.hypot(this.playerVel.x, this.playerVel.z);
+          const launchSpd = Math.min(35, Math.max(19.5, curSpd * 1.1));
+          const dLen = curSpd > 0.2 ? curSpd : 1;
+          const dx = curSpd > 0.2 ? this.playerVel.x / dLen : this.slideDir.x;
+          const dz = curSpd > 0.2 ? this.playerVel.z / dLen : this.slideDir.z;
+          this.playerVel.x = dx * launchSpd;
+          this.playerVel.z = dz * launchSpd;
+          this.sliding = false;
+          this.virtualSlide = false;
+        }
+        soundEngine.playJump();
       }
-      soundEngine.playJump();
     }
 
-    // Gravity & physics
+    // Gravity & physics (reduced gravity while wall-running or grappling)
     const prevY = this.playerPos.y;
-    this.playerVel.y -= 22.5 * dt;
-    let { grounded } = resolvePlayerPhysics(this.arena, this.playerPos, this.playerVel, dt);
+    const gravScale = this.wallRunning ? 0.28 : this.grappleActive ? 0.15 : 1.0;
+    this.playerVel.y -= 22.5 * gravScale * dt;
+    let { grounded } = resolvePlayerPhysics(
+      this.arena,
+      this.playerPos,
+      this.playerVel,
+      dt,
+      PLAYER_RADIUS,
+      undefined,
+      undefined,
+      this.destroyedBlockIds
+    );
+    if (grounded) this.wallRunning = false;
 
     // Downstairs / slope slide physics: hug stair steps cleanly & gain massive downhill speed!
     if (this.sliding && this.playerVel.y <= 1.2) {
@@ -2943,7 +3597,8 @@ export class BlockfrontEngine {
         this.playerPos.x,
         this.playerPos.z,
         this.playerPos.y + 0.14,
-        PLAYER_RADIUS * 0.85
+        PLAYER_RADIUS * 0.85,
+        this.destroyedBlockIds
       );
       const stepDrop = this.playerPos.y - floorBelow;
       if (stepDrop > 0.005 && stepDrop <= 0.95) {
@@ -2966,6 +3621,26 @@ export class BlockfrontEngine {
 
     this.grounded = grounded;
 
+    // Update 3D Grapple Tether visual mesh
+    if (this.grappleActive) {
+      const handX = this.playerPos.x + cosY * 0.25;
+      const handY = this.playerPos.y + this.eyeHeightCurrent - 0.18;
+      const handZ = this.playerPos.z - sinY * 0.25;
+      const pts = [new THREE.Vector3(handX, handY, handZ), this.grappleAnchor.clone()];
+      if (!this.grappleLine) {
+        this.grappleLine = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(pts),
+          new THREE.LineBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.95 })
+        );
+        this.fxGroup.add(this.grappleLine);
+      } else {
+        this.grappleLine.visible = true;
+        this.grappleLine.geometry.setFromPoints(pts);
+      }
+    } else if (this.grappleLine) {
+      this.grappleLine.visible = false;
+    }
+
     // Footstep cadence
     const hSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
     if (this.grounded && hSpeed > 1.8 && !this.sliding) {
@@ -2981,10 +3656,14 @@ export class BlockfrontEngine {
     this.recoilPitch = THREE.MathUtils.damp(this.recoilPitch, 0, 11, dt);
     this.recoilYaw = THREE.MathUtils.damp(this.recoilYaw, 0, 11, dt);
 
-    // Smooth camera eye height & slide tilt
+    // Smooth camera eye height & slide / wall-run roll
     const targetEye = this.crouching ? PLAYER_CROUCH_EYE_HEIGHT : PLAYER_EYE_HEIGHT;
     this.eyeHeightCurrent = THREE.MathUtils.damp(this.eyeHeightCurrent, targetEye, 16, dt);
-    const targetRoll = this.sliding ? -0.065 : strafeInput * -0.018;
+    const targetRoll = this.wallRunning
+      ? this.wallSideSign * -0.21
+      : this.sliding
+      ? -0.065
+      : strafeInput * -0.018;
     this.cameraRoll = THREE.MathUtils.damp(this.cameraRoll, targetRoll, 12, dt);
 
     const w = this.getActiveWeapon();
@@ -3434,6 +4113,7 @@ export class BlockfrontEngine {
             }
           }
           this.updatePracticeBots(dt);
+          this.updatePracticeScorestreaks(dt, now);
           this.updateLocalProjectiles(dt, now);
         } else if (this.phase === 'round-end') {
           this.phaseTimer -= dt;
@@ -3609,7 +4289,7 @@ export class BlockfrontEngine {
     const oy = this.camera.position.y;
     const oz = this.camera.position.z;
     const maxR = w.slot === 'melee' ? (w.meleeRange ?? 3.2) + 0.4 : w.range;
-    const wallDist = raycastArena(this.arena, ox, oy, oz, _dirVec.x, _dirVec.y, _dirVec.z, maxR) ?? maxR;
+    const wallDist = raycastArena(this.arena, ox, oy, oz, _dirVec.x, _dirVec.y, _dirVec.z, maxR, this.destroyedBlockIds) ?? maxR;
 
     if (this.engineMode === 'practice') {
       for (const bot of this.bots) {
@@ -3699,7 +4379,7 @@ export class BlockfrontEngine {
       const angDist = Math.hypot(dYaw, dPitch);
       if (angDist > maxCone) return;
       if (best && angDist >= best.angDist) return;
-      if (!hasLineOfSight(this.arena, camX, camY, camZ, tx, targetY, tz)) return;
+      if (!hasLineOfSight(this.arena, camX, camY, camZ, tx, targetY, tz, this.destroyedBlockIds)) return;
 
       best = { dYaw, dPitch, angDist, maxCone, dist };
     };
@@ -3842,6 +4522,46 @@ export class BlockfrontEngine {
       ? this.getSpectatorTarget()
       : null;
 
+    const now = performance.now();
+    const uavActive =
+      this.engineMode === 'practice'
+        ? now < this.localUavUntil
+        : this.engineMode === 'online'
+        ? now < this.onlineUavUntilSelf ||
+          (this.localTeam === 'red'
+            ? now < this.onlineUavUntilRed
+            : this.localTeam === 'blue'
+            ? now < this.onlineUavUntilBlue
+            : false)
+        : false;
+    const grappleMaxCd = this.perks.mobility === 'overdrive-hook' ? 5.6 : 8.0;
+    const grappleCooldownPct = this.grappleCooldown <= 0 ? 1 : Math.max(0, Math.min(1, 1 - this.grappleCooldown / grappleMaxCd));
+
+    const minimapBlips: HudState['minimapBlips'] = [];
+    for (const p of players) {
+      if (p.id === this.localPlayerId || !p.alive) continue;
+      const hostile = this.isOpposingTeam(this.localTeam, this.localPlayerId, p.team, p.id);
+      if (!hostile) {
+        minimapBlips.push({ id: p.id, x: p.x, z: p.z, kind: 'ally', team: p.team });
+        continue;
+      }
+      const firedRecently =
+        this.engineMode === 'practice'
+          ? now - (this.botGunfireAt.get(p.id) ?? 0) < 2400
+          : now - (this.onlineGunfireAt.get(p.id) ?? 0) < 2400;
+      const hiddenByGhost = p.perks?.mobility === 'ghost';
+      if ((uavActive && !hiddenByGhost) || firedRecently) {
+        minimapBlips.push({ id: p.id, x: p.x, z: p.z, kind: 'enemy', team: p.team });
+      }
+    }
+    const activeTurrets =
+      this.engineMode === 'practice'
+        ? this.localTurrets
+        : this.lastOnlineSnapshot?.turrets ?? [];
+    for (const t of activeTurrets) {
+      minimapBlips.push({ id: t.id, x: t.x, z: t.z, kind: 'turret', team: t.team });
+    }
+
     this.onHudUpdate({
       active: this.engineMode !== 'menu',
       mode: this.engineMode === 'menu' ? 'menu' : this.matchMode,
@@ -3906,6 +4626,23 @@ export class BlockfrontEngine {
       kothHill: this.kothHill,
       gunTier: this.gunGameTier,
       gunMaxTier: GUN_GAME_LADDER.length,
+      grappleCooldownPct,
+      grappleActive: this.grappleActive,
+      wallRunning: this.wallRunning,
+      perks: this.perks,
+      streakKills: this.streakKills,
+      streakCosts: {
+        uav: getStreakCost('uav', this.perks),
+        turret: getStreakCost('turret', this.perks),
+        orbital: getStreakCost('orbital', this.perks),
+      },
+      streaksReady: {
+        uav: this.unlockedStreaks.has('uav'),
+        turret: this.unlockedStreaks.has('turret'),
+        orbital: this.unlockedStreaks.has('orbital'),
+      },
+      uavActive,
+      minimapBlips,
       killcam: this.killcamActive
         ? {
             killerName: this.killcamKillerName,
@@ -4017,6 +4754,10 @@ export class BlockfrontEngine {
     else if (e.code === 'Digit2') this.equipSlot('secondary');
     else if (e.code === 'Digit3') this.equipSlot('melee');
     else if (e.code === 'Digit4') this.equipSlot('utility');
+    else if (e.code === 'Digit5' && !e.repeat) this.triggerStreak('uav');
+    else if (e.code === 'Digit6' && !e.repeat) this.triggerStreak('turret');
+    else if (e.code === 'Digit7' && !e.repeat) this.triggerStreak('orbital');
+    else if (e.code === 'KeyX' && !e.repeat) this.triggerGrapple();
     else if (e.code === 'KeyQ') this.equipSlot(this.prevSlot);
     else if (e.code === 'KeyR') this.startReload();
     else if (e.code === 'KeyE' && !e.repeat) {

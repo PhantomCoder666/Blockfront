@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import type { WeaponAttachmentSelection } from '../shared/types';
 import { getSkinById, getWeaponById } from '../shared/weapons';
 import { buildWeaponModel } from './models';
 import { createMaterialLibrary } from './textures';
@@ -8,17 +9,19 @@ import { createMaterialLibrary } from './textures';
 interface WeaponPreviewProps {
   weaponId: string;
   skinId: string;
+  attachments?: WeaponAttachmentSelection;
 }
 
-export function WeaponPreview({ weaponId, skinId }: WeaponPreviewProps) {
+export function WeaponPreview({ weaponId, skinId, attachments }: WeaponPreviewProps) {
   const mountRef = useRef<HTMLDivElement>(null);
-  const stateRef = useRef({ weaponId, skinId, dirty: true });
+  const stateRef = useRef({ weaponId, skinId, attachments, dirty: true });
 
   useEffect(() => {
     stateRef.current.weaponId = weaponId;
     stateRef.current.skinId = skinId;
+    stateRef.current.attachments = attachments;
     stateRef.current.dirty = true;
-  }, [weaponId, skinId]);
+  }, [weaponId, skinId, attachments]);
 
   useEffect(() => {
     const el = mountRef.current;
@@ -73,9 +76,15 @@ export function WeaponPreview({ weaponId, skinId }: WeaponPreviewProps) {
 
     const rebuild = () => {
       while (pivot.children.length > 0) pivot.remove(pivot.children[0]);
-      const built = buildWeaponModel(getWeaponById(stateRef.current.weaponId), getSkinById(stateRef.current.skinId), matLib);
+      const weapon = getWeaponById(stateRef.current.weaponId);
+      const built = buildWeaponModel(
+        weapon,
+        getSkinById(stateRef.current.skinId),
+        matLib,
+        stateRef.current.attachments
+      );
       built.group.position.set(0, 0, 0.14);
-      const scale = getWeaponById(stateRef.current.weaponId).slot === 'utility' ? 1.85 : getWeaponById(stateRef.current.weaponId).category === 'sniper' ? 0.92 : 1.15;
+      const scale = weapon.slot === 'utility' ? 1.85 : weapon.category === 'sniper' ? 0.92 : 1.15;
       built.group.scale.setScalar(scale);
       pivot.add(built.group);
       stateRef.current.dirty = false;

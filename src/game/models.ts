@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { SkinSpec, TeamId, WeaponSpec } from '../shared/types';
+import type { SkinSpec, TeamId, WeaponAttachmentSelection, WeaponSpec } from '../shared/types';
 import { getSkinById } from '../shared/weapons';
 import type { MaterialLibrary } from './textures';
 
@@ -85,7 +85,8 @@ function hollowOptic(
 export function buildWeaponModel(
   weapon: WeaponSpec,
   skin: SkinSpec | undefined,
-  lib?: MaterialLibrary
+  lib?: MaterialLibrary,
+  attachments?: Partial<WeaponAttachmentSelection> | null
 ): { group: THREE.Group; muzzleOffset: THREE.Vector3; adsOffset: THREE.Vector3 } {
   const s = skin ?? getSkinById('standard-slate');
   const group = new THREE.Group();
@@ -467,7 +468,165 @@ export function buildWeaponModel(
       break;
   }
 
+  // Gunsmith 3D attachment overlay for primary & secondary firearms
+  if (attachments && (weapon.slot === 'primary' || weapon.slot === 'secondary')) {
+    const isSidearm = weapon.slot === 'secondary';
+    const railY = isSidearm ? 0.088 : weapon.category === 'sniper' ? 0.095 : 0.108;
+    const railZ = isSidearm ? -0.04 : -0.05;
+
+    if (attachments.optic && attachments.optic !== 'iron') {
+      if (attachments.optic === 'reflex') {
+        hollowOptic(group, 0.054, 0.042, 0.06, railY + 0.014, railZ, darkMetal, '#ef4444');
+        adsOffset = new THREE.Vector3(0, -(railY + 0.014), -0.24);
+      } else if (attachments.optic === 'acog') {
+        part(group, 0.032, 0.028, 0.09, 0, railY - 0.008, railZ, darkMetal);
+        part(group, 0.056, 0.052, 0.16, 0, railY + 0.02, railZ - 0.01, darkMetal);
+        part(group, 0.062, 0.058, 0.022, 0, railY + 0.02, railZ - 0.095, accentMat);
+        part(
+          group,
+          0.044,
+          0.04,
+          0.008,
+          0,
+          railY + 0.02,
+          railZ - 0.108,
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.42 })
+        );
+        adsOffset = new THREE.Vector3(0, -(railY + 0.02), -0.22);
+      } else if (attachments.optic === 'thermal') {
+        hollowOptic(group, 0.064, 0.05, 0.085, railY + 0.016, railZ, darkMetal, '#f59e0b');
+        part(group, 0.022, 0.012, 0.05, 0, railY + 0.045, railZ, accentMat);
+        adsOffset = new THREE.Vector3(0, -(railY + 0.016), -0.23);
+      }
+    }
+
+    if (attachments.muzzle && attachments.muzzle !== 'standard') {
+      const mx = muzzleOffset.x;
+      const my = muzzleOffset.y;
+      const mz = muzzleOffset.z;
+      if (attachments.muzzle === 'suppressor') {
+        const cyl = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.024, 0.024, 0.17, 12),
+          darkMetal
+        );
+        cyl.rotation.x = Math.PI / 2;
+        cyl.position.set(mx, my, mz - 0.065);
+        cyl.castShadow = true;
+        group.add(cyl);
+        part(group, 0.052, 0.012, 0.018, mx, my, mz - 0.02, accentMat);
+        muzzleOffset = new THREE.Vector3(mx, my, mz - 0.15);
+      } else if (attachments.muzzle === 'compensator') {
+        part(group, 0.054, 0.05, 0.075, mx, my, mz - 0.02, darkMetal);
+        part(group, 0.058, 0.014, 0.055, mx, my + 0.02, mz - 0.02, accentMat);
+        muzzleOffset = new THREE.Vector3(mx, my, mz - 0.065);
+      } else if (attachments.muzzle === 'heavy-barrel') {
+        const shroud = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.02, 0.022, 0.14, 10),
+          darkMetal
+        );
+        shroud.rotation.x = Math.PI / 2;
+        shroud.position.set(mx, my, mz - 0.055);
+        shroud.castShadow = true;
+        group.add(shroud);
+        part(group, 0.044, 0.044, 0.025, mx, my, mz - 0.125, accentMat);
+        muzzleOffset = new THREE.Vector3(mx, my, mz - 0.13);
+      }
+    }
+
+    if (attachments.mag && attachments.mag !== 'standard') {
+      const magZ = isSidearm ? 0.04 : -0.11;
+      const magY = isSidearm ? -0.15 : -0.14;
+      if (attachments.mag === 'extended') {
+        if (isSidearm) {
+          part(group, 0.042, 0.09, 0.054, 0, magY, magZ + 0.015, darkMetal, -0.2);
+        } else {
+          // Twin side-saddle drum cheeks
+          part(group, 0.115, 0.095, 0.085, 0, magY, magZ, darkMetal);
+          part(group, 0.122, 0.024, 0.04, 0, magY, magZ, accentMat);
+        }
+      } else if (attachments.mag === 'fast') {
+        part(group, 0.062, 0.028, 0.096, 0, magY - 0.03, magZ, accentMat, 0.18);
+      } else if (attachments.mag === 'ap') {
+        part(group, 0.06, 0.022, 0.094, 0, magY + 0.02, magZ, new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.75, roughness: 0.25 }), 0.18);
+      }
+    }
+
+    if (attachments.underbarrel && attachments.underbarrel !== 'standard') {
+      const ubZ = isSidearm ? -0.14 : -0.34;
+      const ubY = isSidearm ? -0.026 : -0.042;
+      if (attachments.underbarrel === 'grip') {
+        part(group, 0.036, 0.105, 0.042, 0, ubY - 0.05, ubZ, gripMat);
+        part(group, 0.042, 0.022, 0.048, 0, ubY - 0.095, ubZ, accentMat);
+      } else if (attachments.underbarrel === 'angled') {
+        part(group, 0.042, 0.045, 0.12, 0, ubY - 0.018, ubZ, gripMat, -0.35);
+        part(group, 0.046, 0.018, 0.04, 0, ubY - 0.032, ubZ - 0.04, accentMat);
+      } else if (attachments.underbarrel === 'laser') {
+        part(group, 0.036, 0.028, 0.085, 0.042, ubY + 0.02, ubZ + 0.04, darkMetal);
+        part(group, 0.018, 0.018, 0.02, 0.042, ubY + 0.02, ubZ - 0.01, new THREE.MeshBasicMaterial({ color: 0x22d3ee }));
+        const beam = new THREE.Mesh(
+          new THREE.BoxGeometry(0.004, 0.004, 1.8),
+          new THREE.MeshBasicMaterial({
+            color: 0x22d3ee,
+            transparent: true,
+            opacity: 0.24,
+            depthWrite: false,
+          })
+        );
+        beam.position.set(0.042, ubY + 0.02, ubZ - 0.92);
+        group.add(beam);
+      }
+    }
+  }
+
   return { group, muzzleOffset, adsOffset };
+}
+
+export interface TurretRig {
+  root: THREE.Group;
+  head: THREE.Group;
+  muzzlePoint: THREE.Vector3;
+  beaconMat: THREE.MeshStandardMaterial;
+}
+
+/**
+ * Builds an animated 3D Sentry Auto-Turret rig grounded at y = 0.
+ */
+export function buildTurretRig(team: TeamId): TurretRig {
+  const root = new THREE.Group();
+  const teamColor = team === 'blue' ? 0x38bdf8 : team === 'red' ? 0xef4444 : 0xf59e0b;
+  const darkMetal = new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.72, roughness: 0.35 });
+  const armorMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.45, roughness: 0.45 });
+  const beaconMat = new THREE.MeshStandardMaterial({
+    color: teamColor,
+    emissive: teamColor,
+    emissiveIntensity: 0.9,
+    roughness: 0.2,
+    metalness: 0.3,
+  });
+
+  // Tripod base legs
+  part(root, 0.72, 0.1, 0.16, 0, 0.05, 0, darkMetal, 0, 0.65);
+  part(root, 0.72, 0.1, 0.16, 0, 0.05, 0, darkMetal, 0, -0.65);
+  part(root, 0.32, 0.56, 0.32, 0, 0.32, 0, armorMat); // pedestal column
+  part(root, 0.38, 0.08, 0.38, 0, 0.62, 0, darkMetal); // turret ring
+
+  // Rotating gun head
+  const head = new THREE.Group();
+  head.position.set(0, 0.78, 0);
+  root.add(head);
+
+  part(head, 0.44, 0.34, 0.52, 0, 0, 0, armorMat); // housing
+  part(head, 0.46, 0.08, 0.48, 0, 0.08, 0, beaconMat); // team IFF band
+  part(head, 0.12, 0.12, 0.66, -0.1, -0.02, -0.44, darkMetal); // left barrel
+  part(head, 0.12, 0.12, 0.66, 0.1, -0.02, -0.44, darkMetal); // right barrel
+  part(head, 0.18, 0.14, 0.12, 0, 0.22, -0.08, beaconMat); // optic sensor dome
+
+  return {
+    root,
+    head,
+    muzzlePoint: new THREE.Vector3(0, 0.78, -0.78),
+    beaconMat,
+  };
 }
 
 export interface CharacterRig {

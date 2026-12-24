@@ -7,8 +7,8 @@ export interface Vec3 {
   z: number;
 }
 
-export function getCollidableBlocks(arena: ArenaSpec): ArenaBlock[] {
-  return arena.blocks.filter((b) => b.collidable !== false);
+export function getCollidableBlocks(arena: ArenaSpec, destroyedBlockIds?: Set<string>): ArenaBlock[] {
+  return arena.blocks.filter((b) => b.collidable !== false && !(b.id && destroyedBlockIds?.has(b.id)));
 }
 
 /**
@@ -71,6 +71,68 @@ export function rayIntersectBox(
   return tmin >= 0 && tmin <= maxDist ? tmin : null;
 }
 
+export interface ArenaRaycastHit {
+  dist: number;
+  block: ArenaBlock | null;
+  nx: number;
+  ny: number;
+  nz: number;
+}
+
+export function raycastArenaDetailed(
+  arena: ArenaSpec,
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  maxDist: number,
+  destroyedBlockIds?: Set<string>
+): ArenaRaycastHit | null {
+  let best: ArenaRaycastHit | null = null;
+
+  if (dy < -1e-6 && oy > 0) {
+    const tGround = -oy / dy;
+    if (tGround >= 0 && tGround <= maxDist) {
+      best = { dist: tGround, block: null, nx: 0, ny: 1, nz: 0 };
+    }
+  }
+
+  for (let i = 0; i < arena.blocks.length; i++) {
+    const b = arena.blocks[i];
+    if (b.collidable === false) continue;
+    if (b.id && destroyedBlockIds?.has(b.id)) continue;
+    const hw = b.w / 2;
+    const hd = b.d / 2;
+    const hit = rayIntersectBox(
+      ox, oy, oz, dx, dy, dz,
+      b.x - hw, b.y, b.z - hd,
+      b.x + hw, b.y + b.h, b.z + hd,
+      best ? best.dist : maxDist
+    );
+    if (hit !== null && (!best || hit < best.dist)) {
+      const hx = ox + dx * hit;
+      const hy = oy + dy * hit;
+      const hz = oz + dz * hit;
+      const ex = Math.abs(Math.abs(hx - b.x) - hw);
+      const eyTop = Math.abs(hy - (b.y + b.h));
+      const eyBot = Math.abs(hy - b.y);
+      const ez = Math.abs(Math.abs(hz - b.z) - hd);
+      let nx = 0;
+      let ny = 0;
+      let nz = 0;
+      if (eyTop <= ex && eyTop <= ez && eyTop <= eyBot) ny = 1;
+      else if (eyBot <= ex && eyBot <= ez) ny = -1;
+      else if (ex <= ez) nx = hx >= b.x ? 1 : -1;
+      else nz = hz >= b.z ? 1 : -1;
+      best = { dist: hit, block: b, nx, ny, nz };
+    }
+  }
+
+  return best;
+}
+
 export function raycastArena(
   arena: ArenaSpec,
   ox: number,
@@ -79,7 +141,8 @@ export function raycastArena(
   dx: number,
   dy: number,
   dz: number,
-  maxDist: number
+  maxDist: number,
+  destroyedBlockIds?: Set<string>
 ): number | null {
   let closest: number | null = null;
 
@@ -95,6 +158,7 @@ export function raycastArena(
   for (let i = 0; i < arena.blocks.length; i++) {
     const b = arena.blocks[i];
     if (b.collidable === false) continue;
+    if (b.id && destroyedBlockIds?.has(b.id)) continue;
     const hw = b.w / 2;
     const hd = b.d / 2;
     const hit = rayIntersectBox(
@@ -117,7 +181,8 @@ export function hasLineOfSight(
   az: number,
   bx: number,
   by: number,
-  bz: number
+  bz: number,
+  destroyedBlockIds?: Set<string>
 ): boolean {
   const vx = bx - ax;
   const vy = by - ay;
@@ -125,7 +190,7 @@ export function hasLineOfSight(
   const dist = Math.hypot(vx, vy, vz);
   if (dist < 0.05) return true;
   const inv = 1 / dist;
-  const hit = raycastArena(arena, ax, ay, az, vx * inv, vy * inv, vz * inv, dist - 0.12);
+  const hit = raycastArena(arena, ax, ay, az, vx * inv, vy * inv, vz * inv, dist - 0.12, destroyedBlockIds);
   return hit === null;
 }
 
@@ -193,7 +258,8 @@ export function resolvePlayerPhysics(
   dt: number,
   radius = PLAYER_RADIUS,
   height = PLAYER_HEIGHT,
-  stepHeight = 0.62
+  stepHeight = 0.62,
+  destroyedBlockIds?: Set<string>
 ): { grounded: boolean } {
   const blocks = arena.blocks;
 
@@ -202,6 +268,7 @@ export function resolvePlayerPhysics(
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     if (b.collidable === false) continue;
+    if (b.id && destroyedBlockIds?.has(b.id)) continue;
     const minX = b.x - b.w / 2 - radius;
     const maxX = b.x + b.w / 2 + radius;
     const minZ = b.z - b.d / 2 - radius;
@@ -240,6 +307,7 @@ export function resolvePlayerPhysics(
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     if (b.collidable === false) continue;
+    if (b.id && destroyedBlockIds?.has(b.id)) continue;
     const minX = b.x - b.w / 2 - radius;
     const maxX = b.x + b.w / 2 + radius;
     const minZ = b.z - b.d / 2 - radius;
@@ -285,6 +353,7 @@ export function resolvePlayerPhysics(
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     if (b.collidable === false) continue;
+    if (b.id && destroyedBlockIds?.has(b.id)) continue;
     const minX = b.x - b.w / 2 - radius * 0.85;
     const maxX = b.x + b.w / 2 + radius * 0.85;
     const minZ = b.z - b.d / 2 - radius * 0.85;
@@ -317,7 +386,8 @@ export function stepProjectile(
   pos: Vec3,
   vel: Vec3,
   dt: number,
-  radius = 0.22
+  radius = 0.22,
+  destroyedBlockIds?: Set<string>
 ): void {
   vel.y -= 22 * dt;
   const nx = pos.x + vel.x * dt;
@@ -341,6 +411,7 @@ export function stepProjectile(
   for (let i = 0; i < arena.blocks.length; i++) {
     const b = arena.blocks[i];
     if (b.collidable === false) continue;
+    if (b.id && destroyedBlockIds?.has(b.id)) continue;
     const minX = b.x - b.w / 2 - radius;
     const maxX = b.x + b.w / 2 + radius;
     const minY = b.y - radius;
@@ -373,11 +444,19 @@ export function stepProjectile(
   }
 }
 
-export function getFloorHeightAt(arena: ArenaSpec, x: number, z: number, maxFootY = 2.0, radius = 0): number {
+export function getFloorHeightAt(
+  arena: ArenaSpec,
+  x: number,
+  z: number,
+  maxFootY = 2.0,
+  radius = 0,
+  destroyedBlockIds?: Set<string>
+): number {
   let best = 0;
   for (let i = 0; i < arena.blocks.length; i++) {
     const b = arena.blocks[i];
     if (b.collidable === false) continue;
+    if (b.id && destroyedBlockIds?.has(b.id)) continue;
     const hw = b.w / 2 + radius;
     const hd = b.d / 2 + radius;
     if (x >= b.x - hw && x <= b.x + hw && z >= b.z - hd && z <= b.z + hd) {

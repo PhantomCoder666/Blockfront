@@ -181,6 +181,60 @@ export interface SkinSelection {
   utility: string;
 }
 
+export type AttachmentSlot = 'optic' | 'muzzle' | 'mag' | 'underbarrel';
+
+export interface WeaponAttachmentSelection {
+  optic: string;
+  muzzle: string;
+  mag: string;
+  underbarrel: string;
+}
+
+export type PerkSlot = 'mobility' | 'handling' | 'survivor';
+
+export type PerkId =
+  | 'lightweight'
+  | 'ghost'
+  | 'overdrive-hook'
+  | 'sleight-of-hand'
+  | 'steady-aim'
+  | 'demolitionist'
+  | 'quick-fix'
+  | 'flak-jacket'
+  | 'hardline';
+
+export interface PerkSelection {
+  mobility: PerkId;
+  handling: PerkId;
+  survivor: PerkId;
+}
+
+export type StreakId = 'uav' | 'turret' | 'orbital';
+
+export interface TurretState {
+  id: string;
+  ownerId: string;
+  team: TeamId;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  hp: number;
+  maxHp: number;
+  expiresAt: number;
+}
+
+export interface OrbitalStrikeState {
+  id: string;
+  ownerId: string;
+  team: TeamId;
+  x: number;
+  y: number;
+  z: number;
+  impactAt: number;
+  expiresAt: number;
+}
+
 export type BlockMaterialType =
   | 'concrete'
   | 'steel'
@@ -200,6 +254,7 @@ export type BlockMaterialType =
   | 'metal-dark';
 
 export interface ArenaBlock {
+  id?: string;
   x: number;
   y: number; // bottom Y
   z: number;
@@ -208,6 +263,8 @@ export interface ArenaBlock {
   d: number;
   mat: BlockMaterialType;
   collidable?: boolean;
+  destructible?: boolean;
+  maxHp?: number;
   rotY?: number;
   label?: string;
 }
@@ -330,6 +387,10 @@ export interface PlayerProfile {
   weaponMastery?: Record<string, WeaponMasteryEntry>;
   loadout: LoadoutSelection;
   skins: SkinSelection;
+  weaponAttachments?: Record<string, WeaponAttachmentSelection>;
+  unlockedAttachments?: string[];
+  perks?: PerkSelection;
+  unlockedPerks?: string[];
   unlockedWeapons: string[];
   unlockedSkins: string[];
   equippedFinisher?: string;
@@ -429,6 +490,8 @@ export interface NetPlayerState {
   skinId: string;
   loadout: LoadoutSelection;
   skins: SkinSelection;
+  attachments?: Record<string, WeaponAttachmentSelection>;
+  perks?: PerkSelection;
   ready: boolean;
   isBot?: boolean;
   connected: boolean;
@@ -513,6 +576,12 @@ export interface RoomSnapshot {
   killFeed: KillFeedEvent[];
   projectiles: ActiveProjectile[];
   kothHill?: KothHillState | null;
+  destroyedBlocks?: string[];
+  turrets?: TurretState[];
+  orbitalStrikes?: OrbitalStrikeState[];
+  uavUntilBlue?: number;
+  uavUntilRed?: number;
+  uavUntilPlayers?: Record<string, number>;
   serverTime: number;
 }
 
@@ -525,6 +594,8 @@ export type ClientMessage =
       callsign: string;
       loadout: LoadoutSelection;
       skins: SkinSelection;
+      attachments?: Record<string, WeaponAttachmentSelection>;
+      perks?: PerkSelection;
       mmr?: number;
       prestige?: number;
       reconnectToken?: string;
@@ -539,7 +610,13 @@ export type ClientMessage =
   | { type: 'lobby:updateSettings'; settings: Partial<LobbySettings> }
   | { type: 'lobby:voteMap'; mapId: string }
   | { type: 'lobby:start' }
-  | { type: 'lobby:loadout'; loadout: LoadoutSelection; skins: SkinSelection }
+  | {
+      type: 'lobby:loadout';
+      loadout: LoadoutSelection;
+      skins: SkinSelection;
+      attachments?: Record<string, WeaponAttachmentSelection>;
+      perks?: PerkSelection;
+    }
   | { type: 'party:create' }
   | { type: 'party:join'; partyCode: string }
   | { type: 'party:leave' }
@@ -554,6 +631,7 @@ export type ClientMessage =
   | { type: 'combat:melee'; origin: [number, number, number]; dir: [number, number, number]; weaponId: string }
   | { type: 'combat:throw'; origin: [number, number, number]; dir: [number, number, number]; weaponId: string }
   | { type: 'combat:reload'; weaponId: string }
+  | { type: 'combat:streak'; streak: StreakId; target?: [number, number, number] }
   | { type: 'match:rematch' };
 
 export type ServerMessage =
@@ -564,8 +642,10 @@ export type ServerMessage =
   | { type: 'party:snapshot'; party: PartyState | null }
   | { type: 'party:inviteReceived'; partyCode: string; fromId: string; fromCallsign: string }
   | { type: 'friends:onlineList'; online: Record<string, 'online' | 'in-lobby' | 'in-match'> }
-  | { type: 'combat:shot'; shooterId: string; origin: [number, number, number]; endPoints: [number, number, number][]; weaponId: string }
+  | { type: 'combat:shot'; shooterId: string; origin: [number, number, number]; endPoints: [number, number, number][]; weaponId: string; suppressed?: boolean }
   | { type: 'combat:hit'; shooterId: string; targetId: string; damage: number; headshot: boolean; remainingHp: number; fatal: boolean; hitPoint: [number, number, number] }
+  | { type: 'combat:blockDestroyed'; blockId: string; x: number; y: number; z: number }
+  | { type: 'combat:streakTriggered'; playerId: string; callsign: string; team: TeamId; streak: StreakId; x: number; y: number; z: number }
   | { type: 'combat:explosion'; id: string; weaponId: string; x: number; y: number; z: number; radius: number; ownerId: string }
   | { type: 'combat:blind'; durationMs: number }
   | { type: 'combat:impulse'; vx: number; vy: number; vz: number }

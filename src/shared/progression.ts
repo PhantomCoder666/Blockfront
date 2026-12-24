@@ -1,4 +1,5 @@
 import { createDefaultBattlePass } from './battlePass';
+import { DEFAULT_PERKS } from './gunsmith';
 import type { DailyChallenge, GameMode, PlayerProfile, PlayerSettings } from './types';
 import { DEFAULT_LOADOUT, DEFAULT_SKINS } from './weapons';
 
@@ -140,6 +141,10 @@ export function createDefaultProfile(uid: string, callsign: string, isGuest = fa
     weaponMastery: {},
     loadout: { ...DEFAULT_LOADOUT },
     skins: { ...DEFAULT_SKINS },
+    weaponAttachments: {},
+    unlockedAttachments: [],
+    perks: { ...DEFAULT_PERKS },
+    unlockedPerks: ['lightweight', 'sleight-of-hand', 'quick-fix'],
     unlockedWeapons: ['vanguard-ar4', 'p14-sidearm', 'combat-blade', 'frag-cube'],
     unlockedSkins: ['standard-slate'],
     stats: {

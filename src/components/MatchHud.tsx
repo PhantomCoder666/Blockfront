@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, Eye, Flag, Pause, Video } from 'lucide-react';
+import { Anchor, ChevronLeft, ChevronRight, Eye, Flag, Pause, Radio, Video } from 'lucide-react';
 import type { HudState } from '../game/engine';
+import { getPerkById, SCORESTREAKS } from '../shared/gunsmith';
 import { getRankInfo } from '../shared/ranked';
-import type { PlayerSettings, WeaponSlot } from '../shared/types';
+import type { PlayerSettings, StreakId, WeaponSlot } from '../shared/types';
 import { getWeaponById } from '../shared/weapons';
 import { ScopeOverlay } from './ScopeOverlay';
 import { SettingsPanel } from './SettingsPanel';
@@ -21,6 +22,7 @@ interface MatchHudProps {
   onSkipKillcam?: () => void;
   onCycleSpectator?: (dir: number) => void;
   onToggleFreeCam?: () => void;
+  onTriggerStreak?: (streak: StreakId) => void;
   connectionStatus?: 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 }
 
@@ -45,6 +47,7 @@ export function MatchHud({
   onSkipKillcam,
   onCycleSpectator,
   onToggleFreeCam,
+  onTriggerStreak,
   connectionStatus,
 }: MatchHudProps) {
   const [tabScoreboard, setTabScoreboard] = useState(false);
@@ -259,22 +262,138 @@ export function MatchHud({
         )}
       </div>
 
-      {/* Top-Left Map & Match Meta */}
-      <div className="fixed left-5 top-4 flex items-center gap-2">
-        <div className="rounded border border-white/10 bg-[#0f172a]/85 px-3 py-1.5 text-xs text-slate-300">
-          <span className="font-semibold text-white">{hud.mapName}</span>
-          <span className="mx-1.5 text-slate-500">·</span>
-          <span className="uppercase">{hud.mode}</span>
+      {/* Top-Left Map, Tactical Minimap & Match Meta */}
+      <div className="fixed left-5 top-4 flex flex-col items-start gap-2">
+        <div className="flex items-center gap-2">
+          <div className="rounded border border-white/10 bg-[#0f172a]/85 px-3 py-1.5 text-xs text-slate-300">
+            <span className="font-semibold text-white">{hud.mapName}</span>
+            <span className="mx-1.5 text-slate-500">·</span>
+            <span className="uppercase">{hud.mode}</span>
+          </div>
+          {touchActive && (
+            <button
+              onClick={() => onSetMobilePaused?.(!mobilePaused)}
+              aria-label="Pause Match"
+              className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded border border-white/15 bg-[#0f172a]/90 text-white"
+            >
+              <Pause className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
-        {touchActive && (
-          <button
-            onClick={() => onSetMobilePaused?.(!mobilePaused)}
-            aria-label="Pause Match"
-            className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded border border-white/15 bg-[#0f172a]/90 text-white"
-          >
-            <Pause className="h-3.5 w-3.5" />
-          </button>
-        )}
+
+        {/* Tactical Radar Minimap */}
+        {!hud.killcam && (hud.phase === 'playing' || hud.phase === 'sudden-death' || hud.phase === 'countdown') && (() => {
+          const me = hud.players.find((p) => p.id === hud.localPlayerId);
+          const myX = me?.x ?? 0;
+          const myZ = me?.z ?? 0;
+          const yaw = me?.yaw ?? 0;
+          const cosY = Math.cos(yaw);
+          const sinY = Math.sin(yaw);
+          const radarRange = 46;
+          const radiusPx = 56;
+          const sizePx = 124;
+          const center = sizePx / 2;
+
+          const toRadar = (wx: number, wz: number) => {
+            const dx = wx - myX;
+            const dz = wz - myZ;
+            const right = dx * cosY - dz * sinY;
+            const forward = -dx * sinY - dz * cosY;
+            let px = (right / radarRange) * radiusPx;
+            let py = -(forward / radarRange) * radiusPx;
+            const d = Math.hypot(px, py);
+            const clamped = d > radiusPx - 5;
+            if (clamped) {
+              const s = (radiusPx - 5) / d;
+              px *= s;
+              py *= s;
+            }
+            return { x: center + px, y: center + py, clamped };
+          };
+
+          const hillPt = hud.kothHill ? toRadar(hud.kothHill.x, hud.kothHill.z) : null;
+
+          return (
+            <div className="flex flex-col items-start gap-1">
+              <div
+                className={`relative overflow-hidden rounded-md border bg-[#0b1120]/88 ${
+                  hud.uavActive ? 'border-sky-400/60' : 'border-white/15'
+                }`}
+                style={{ width: sizePx, height: sizePx }}
+              >
+                <svg width={sizePx} height={sizePx} className="block">
+                  {/* Radar rings */}
+                  <circle cx={center} cy={center} r={radiusPx * 0.48} fill="none" stroke="rgba(148,163,184,0.16)" strokeWidth={1} />
+                  <circle cx={center} cy={center} r={radiusPx} fill="none" stroke="rgba(148,163,184,0.22)" strokeWidth={1} />
+                  {/* Forward vision cone */}
+                  <path
+                    d={`M ${center} ${center} L ${center - 28} ${center - radiusPx} L ${center + 28} ${center - radiusPx} Z`}
+                    fill={hud.uavActive ? 'rgba(56,189,248,0.14)' : 'rgba(255,255,255,0.05)'}
+                  />
+                  {/* KOTH Hill marker */}
+                  {hillPt && (
+                    <rect
+                      x={hillPt.x - 4}
+                      y={hillPt.y - 4}
+                      width={8}
+                      height={8}
+                      transform={`rotate(45 ${hillPt.x} ${hillPt.y})`}
+                      fill={
+                        hud.kothHill?.owner === 'blue'
+                          ? '#60a5fa'
+                          : hud.kothHill?.owner === 'red'
+                          ? '#f87171'
+                          : '#fbbf24'
+                      }
+                      opacity={0.9}
+                    />
+                  )}
+                  {/* Minimap blips */}
+                  {hud.minimapBlips.map((b) => {
+                    const pt = toRadar(b.x, b.z);
+                    if (b.kind === 'turret') {
+                      return (
+                        <rect
+                          key={b.id}
+                          x={pt.x - 3}
+                          y={pt.y - 3}
+                          width={6}
+                          height={6}
+                          fill="#f59e0b"
+                          stroke="#0f172a"
+                          strokeWidth={1}
+                        />
+                      );
+                    }
+                    const fill = b.kind === 'ally' ? '#38bdf8' : '#ef4444';
+                    return (
+                      <circle
+                        key={b.id}
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={pt.clamped ? 2.6 : 3.4}
+                        fill={fill}
+                        stroke="#0b1120"
+                        strokeWidth={1}
+                      />
+                    );
+                  })}
+                  {/* Local player center chevron */}
+                  <polygon
+                    points={`${center},${center - 5} ${center + 4},${center + 4} ${center},${center + 2} ${center - 4},${center + 4}`}
+                    fill="#34d399"
+                  />
+                </svg>
+                {hud.uavActive && (
+                  <div className="absolute bottom-1 left-1.5 flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-sky-300">
+                    <Radio className="h-2.5 w-2.5" />
+                    UAV
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Top-Right Kill Feed */}
@@ -447,10 +566,19 @@ export function MatchHud({
         </div>
       )}
 
-      {/* Bottom-Left Health & Movement Readout (hidden if mobile touch joystick sits bottom-left during combat) */}
+      {/* Bottom-Left Health, Movement & Grapple Readout (hidden if mobile touch joystick sits bottom-left during combat) */}
       {!touchActive && (
         <div className="fixed bottom-5 left-5 flex flex-col gap-1.5">
-          <div className="w-60 rounded border border-white/15 bg-[#0f172a]/90 p-3">
+          {/* Active Perks Line */}
+          <div className="flex items-center gap-2 rounded border border-white/10 bg-[#0f172a]/80 px-2.5 py-1 text-[10px] font-medium text-slate-300">
+            <span className="text-sky-300">{getPerkById(hud.perks.mobility)?.name}</span>
+            <span className="text-slate-600">·</span>
+            <span className="text-amber-300">{getPerkById(hud.perks.handling)?.name}</span>
+            <span className="text-slate-600">·</span>
+            <span className="text-emerald-300">{getPerkById(hud.perks.survivor)?.name}</span>
+          </div>
+
+          <div className="w-64 rounded border border-white/15 bg-[#0f172a]/90 p-3">
             <div className="flex items-baseline justify-between">
               <span className="text-xs font-medium text-slate-400">Health</span>
               <span className={`font-mono-nums text-2xl font-bold leading-none ${hud.hp < 45 ? 'text-red-400' : 'text-white'}`}>
@@ -464,8 +592,36 @@ export function MatchHud({
                 style={{ width: `${hpPct}%` }}
               />
             </div>
+
+            {/* Grapple Cooldown Bar */}
+            <div className="mt-2.5 flex items-center justify-between text-[11px]">
+              <span className="flex items-center gap-1 font-medium text-slate-300">
+                <Anchor className="h-3 w-3 text-cyan-400" />
+                Grapple [X]
+              </span>
+              <span className={`font-mono-nums text-[10px] font-bold ${hud.grappleActive || hud.grappleCooldownPct >= 1 ? 'text-cyan-300' : 'text-slate-400'}`}>
+                {hud.grappleActive ? 'TETHERED' : hud.grappleCooldownPct >= 1 ? 'READY' : `${Math.round(hud.grappleCooldownPct * 100)}%`}
+              </span>
+            </div>
+            <div className="mt-1 h-1 w-full overflow-hidden rounded-sm bg-slate-800">
+              <div
+                className="h-full bg-cyan-400 transition-all duration-75"
+                style={{ width: `${Math.round(hud.grappleCooldownPct * 100)}%` }}
+              />
+            </div>
+
             <div className="mt-2 flex items-center justify-between text-[11px] text-slate-400">
-              <span>{hud.sliding ? 'Sliding' : hud.sprinting ? 'Sprinting' : 'WASD · Shift · C Slide'}</span>
+              <span className={hud.wallRunning ? 'font-bold text-cyan-300' : undefined}>
+                {hud.wallRunning
+                  ? 'WALL-RUN [SPACE] KICK'
+                  : hud.grappleActive
+                  ? 'GRAPPLING'
+                  : hud.sliding
+                  ? 'SLIDING'
+                  : hud.sprinting
+                  ? 'SPRINTING'
+                  : 'WASD · C Slide · X Hook'}
+              </span>
               <span className="font-mono-nums">
                 {hud.kills}K / {hud.deaths}D
               </span>
@@ -490,9 +646,42 @@ export function MatchHud({
         </div>
       )}
 
-      {/* Bottom-Right Ammo & 4-Slot Loadout */}
+      {/* Bottom-Right Scorestreaks, Ammo & 4-Slot Loadout */}
       {!touchActive && (
         <div className="fixed bottom-5 right-5 flex flex-col items-end gap-2">
+          {/* Scorestreaks Strip */}
+          {!isGunGame && (
+            <div className="flex items-center gap-1.5">
+              {SCORESTREAKS.map((st) => {
+                const cost = hud.streakCosts[st.id];
+                const ready = hud.streaksReady[st.id];
+                return (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => onTriggerStreak?.(st.id)}
+                    disabled={!ready}
+                    className={`pointer-events-auto flex items-center gap-1.5 rounded border px-2.5 py-1 text-[11px] whitespace-nowrap transition-colors ${
+                      ready
+                        ? 'border-amber-400 bg-amber-500/25 font-bold text-amber-200 hover:bg-amber-500/35'
+                        : 'border-white/10 bg-[#0f172a]/80 text-slate-400'
+                    }`}
+                  >
+                    <span className="font-mono-nums text-[10px]" style={{ color: ready ? st.accentHex : '#94a3b8' }}>
+                      [{st.keyHint}]
+                    </span>
+                    <span>{st.shortName}</span>
+                    {!ready && (
+                      <span className="font-mono-nums text-[10px] text-slate-500">
+                        {Math.min(hud.streakKills, cost)}/{cost}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {!isGunGame && (
             <div className="flex items-center gap-1.5">
               {slots.map((slot, idx) => {
@@ -503,7 +692,7 @@ export function MatchHud({
                     key={slot}
                     className={`rounded border px-2.5 py-1 text-xs whitespace-nowrap ${
                       active
-                        ? 'border-amber-400 bg-amber-500/20 text-white font-semibold'
+                        ? 'border-amber-400 bg-amber-500/20 font-semibold text-white'
                         : 'border-white/10 bg-[#0f172a]/85 text-slate-400'
                     }`}
                   >
@@ -653,12 +842,16 @@ export function MatchHud({
             )}
 
             {!touchActive && (
-              <div className="mt-4 border-t border-white/10 pt-3 text-xs text-slate-400 flex flex-wrap gap-x-3 gap-y-1">
+              <div className="mt-4 flex flex-wrap gap-x-3 gap-y-1 border-t border-white/10 pt-3 text-xs text-slate-400">
                 <span>WASD Move</span>
                 <span>·</span>
                 <span>Shift Sprint</span>
                 <span>·</span>
                 <span>C Slide</span>
+                <span>·</span>
+                <span>X Grapple Hook</span>
+                <span>·</span>
+                <span>Wall-Run + Space Kick</span>
                 <span>·</span>
                 <span>RMB / E Scope</span>
                 <span>·</span>
@@ -667,6 +860,8 @@ export function MatchHud({
                 <span>R Reload</span>
                 <span>·</span>
                 <span>1-4 Switch</span>
+                <span>·</span>
+                <span>5/6/7 Streaks</span>
               </div>
             )}
           </div>

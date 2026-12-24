@@ -62,6 +62,22 @@
           "type": "object",
           "description": "Equipped wrap/skin ID per weapon slot."
         },
+        "weaponAttachments": {
+          "type": "object",
+          "description": "Per-weapon Gunsmith attachment loadout map (optic, muzzle, mag, underbarrel)."
+        },
+        "unlockedAttachments": {
+          "type": "array",
+          "description": "Globally unlocked Gunsmith attachment keys (max 32)."
+        },
+        "perks": {
+          "type": "object",
+          "description": "Equipped tactical perks across mobility, handling, and survivor slots."
+        },
+        "unlockedPerks": {
+          "type": "array",
+          "description": "Unlocked tactical perk IDs (max 24)."
+        },
         "unlockedWeapons": {
           "type": "array",
           "description": "Bounded list of unlocked weapon IDs (max 64)."

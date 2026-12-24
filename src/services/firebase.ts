@@ -42,13 +42,16 @@ import {
   sanitizeCallsign,
   todayKey,
 } from '../shared/progression';
+import { DEFAULT_PERKS } from '../shared/gunsmith';
 import { getRankInfo, MAX_PRESTIGE } from '../shared/ranked';
 import type {
   FriendRelation,
   LeaderboardEntry,
   MatchRecord,
+  PerkId,
   PlayerProfile,
   PlayerSettings,
+  WeaponAttachmentSelection,
   WeaponMasteryEntry,
 } from '../shared/types';
 
@@ -177,6 +180,24 @@ function clampWeaponMastery(map?: Record<string, WeaponMasteryEntry>): Record<st
   return out;
 }
 
+function clampWeaponAttachments(
+  map?: Record<string, WeaponAttachmentSelection>
+): Record<string, WeaponAttachmentSelection> {
+  if (!map) return {};
+  const out: Record<string, WeaponAttachmentSelection> = {};
+  const entries = Object.entries(map).slice(0, 48);
+  for (const [k, v] of entries) {
+    if (!k || !v) continue;
+    out[String(k).slice(0, 40)] = {
+      optic: String(v.optic ?? 'iron').slice(0, 24),
+      muzzle: String(v.muzzle ?? 'standard').slice(0, 24),
+      mag: String(v.mag ?? 'standard').slice(0, 24),
+      underbarrel: String(v.underbarrel ?? 'standard').slice(0, 24),
+    };
+  }
+  return out;
+}
+
 function clampProfilePayload(p: PlayerProfile) {
   const mmr = Math.max(0, Math.min(10000, Math.round(p.mmr ?? 1000)));
   const peakMmr = Math.max(mmr, Math.min(10000, Math.round(p.rankedPeakMmr ?? mmr)));
@@ -204,6 +225,16 @@ function clampProfilePayload(p: PlayerProfile) {
       melee: String(p.skins.melee).slice(0, 40),
       utility: String(p.skins.utility).slice(0, 40),
     },
+    weaponAttachments: clampWeaponAttachments(p.weaponAttachments),
+    unlockedAttachments: Array.from(new Set(p.unlockedAttachments ?? [])).slice(0, 32),
+    perks: {
+      mobility: String(p.perks?.mobility ?? DEFAULT_PERKS.mobility).slice(0, 24) as PerkId,
+      handling: String(p.perks?.handling ?? DEFAULT_PERKS.handling).slice(0, 24) as PerkId,
+      survivor: String(p.perks?.survivor ?? DEFAULT_PERKS.survivor).slice(0, 24) as PerkId,
+    },
+    unlockedPerks: Array.from(
+      new Set(p.unlockedPerks ?? ['lightweight', 'sleight-of-hand', 'quick-fix'])
+    ).slice(0, 24),
     unlockedWeapons: Array.from(new Set(p.unlockedWeapons)).slice(0, MAX_UNLOCKED_WEAPONS),
     unlockedSkins: Array.from(new Set(p.unlockedSkins)).slice(0, MAX_UNLOCKED_SKINS),
     equippedFinisher: String(p.equippedFinisher ?? 'prism-shatter').slice(0, 40),

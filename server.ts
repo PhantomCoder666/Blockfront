@@ -6,13 +6,27 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
+import {
+  DEFAULT_PERKS,
+  getStreakCost,
+  getWeaponAttachments,
+  resolveWeaponWithAttachments,
+} from './src/shared/gunsmith.js';
 import { getArenaById, getKothHillsForArena, pickMapVoteOptions } from './src/shared/maps.js';
 import { GUN_GAME_LADDER } from './src/shared/mastery.js';
-import { raycastArena, raycastPlayerHitbox, stepProjectile } from './src/shared/physics.js';
+import {
+  getFloorHeightAt,
+  hasLineOfSight,
+  raycastArena,
+  raycastArenaDetailed,
+  raycastPlayerHitbox,
+  stepProjectile,
+} from './src/shared/physics.js';
 import { calculateMatchRewards, sanitizeCallsign } from './src/shared/progression.js';
 import { computeRankedDelta } from './src/shared/ranked.js';
 import type {
   ActiveProjectile,
+  ArenaBlock,
   ArenaSpec,
   GameMode,
   KillFeedEvent,
@@ -21,12 +35,18 @@ import type {
   LoadoutSelection,
   MatchPhase,
   NetPlayerState,
+  OrbitalStrikeState,
   PartyState,
+  PerkId,
+  PerkSelection,
   QueueMode,
   RoomSnapshot,
   ServerMessage,
   SkinSelection,
+  StreakId,
   TeamId,
+  TurretState,
+  WeaponAttachmentSelection,
 } from './src/shared/types.js';
 import {
   computeWeaponDamage,
@@ -53,6 +73,8 @@ interface ConnectedClient {
   callsign: string;
   loadout: LoadoutSelection;
   skins: SkinSelection;
+  attachments: Record<string, WeaponAttachmentSelection>;
+  perks: PerkSelection;
   mmr: number;
   prestige: number;
   reconnectToken: string;
@@ -74,10 +96,20 @@ interface InternalPlayer extends NetPlayerState {
   lastFireAt: Record<string, number>;
   disconnectedAt: number | null;
   respawnAt: number | null;
+  streakKills: number;
+  unlockedStreaks: Set<StreakId>;
   botTargetYaw?: number;
   botStrafeDir?: number;
   botStrafeTimer?: number;
   botFireTimer?: number;
+}
+
+interface InternalTurret extends TurretState {
+  lastFireAt: number;
+}
+
+interface InternalOrbitalStrike extends OrbitalStrikeState {
+  detonated: boolean;
 }
 
 interface ServerRoom {
@@ -102,6 +134,13 @@ interface ServerRoom {
   roundReason: string;
   killFeed: KillFeedEvent[];
   projectiles: ActiveProjectile[];
+  destroyedBlocks: Set<string>;
+  blockHp: Map<string, number>;
+  turrets: InternalTurret[];
+  orbitalStrikes: InternalOrbitalStrike[];
+  uavUntilBlue: number;
+  uavUntilRed: number;
+  uavUntilPlayers: Record<string, number>;
   kothHill: KothHillState | null;
   kothAccumBlue: number;
   kothAccumRed: number;
@@ -124,10 +163,27 @@ const SkinsSchema = z.object({
   utility: z.string().max(40),
 });
 
+const AttachmentSelectionSchema = z.object({
+  optic: z.string().max(32),
+  muzzle: z.string().max(32),
+  mag: z.string().max(32),
+  underbarrel: z.string().max(32),
+});
+
+const AttachmentsMapSchema = z.record(z.string().max(40), AttachmentSelectionSchema).optional();
+
+const PerksSchema = z
+  .object({
+    mobility: z.enum(['lightweight', 'ghost', 'overdrive-hook']),
+    handling: z.enum(['sleight-of-hand', 'steady-aim', 'demolitionist']),
+    survivor: z.enum(['quick-fix', 'flak-jacket', 'hardline']),
+  })
+  .optional();
+
 const LobbySettingsSchema = z.object({
   roundsToWin: z.number().int().min(1).max(15).optional(),
-  scoreLimit: z.number().int().min(5).max(50).optional(),
-  roundTimeSec: z.number().int().min(30).max(180).optional(),
+  scoreLimit: z.number().int().min(5).max(100).optional(),
+  roundTimeSec: z.number().int().min(30).max(300).optional(),
   allowSwaps: z.boolean().optional(),
   botFill: z.boolean().optional(),
   botDifficulty: z.enum(['rookie', 'skilled', 'veteran']).optional(),
@@ -144,6 +200,8 @@ const ClientMsgSchema = z.discriminatedUnion('type', [
     callsign: z.string().min(1).max(30),
     loadout: LoadoutSchema,
     skins: SkinsSchema,
+    attachments: AttachmentsMapSchema,
+    perks: PerksSchema,
     mmr: z.number().finite().min(0).max(5000).optional(),
     prestige: z.number().int().min(0).max(20).optional(),
     reconnectToken: z.string().max(128).optional(),
@@ -165,7 +223,13 @@ const ClientMsgSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('lobby:updateSettings'), settings: LobbySettingsSchema }),
   z.object({ type: z.literal('lobby:voteMap'), mapId: z.string().min(1).max(40) }),
   z.object({ type: z.literal('lobby:start') }),
-  z.object({ type: z.literal('lobby:loadout'), loadout: LoadoutSchema, skins: SkinsSchema }),
+  z.object({
+    type: z.literal('lobby:loadout'),
+    loadout: LoadoutSchema,
+    skins: SkinsSchema,
+    attachments: AttachmentsMapSchema,
+    perks: PerksSchema,
+  }),
   z.object({ type: z.literal('party:create') }),
   z.object({ type: z.literal('party:join'), partyCode: z.string().min(4).max(8) }),
   z.object({ type: z.literal('party:leave') }),
@@ -213,6 +277,11 @@ const ClientMsgSchema = z.discriminatedUnion('type', [
     weaponId: z.string().max(40),
   }),
   z.object({ type: z.literal('combat:reload'), weaponId: z.string().max(40) }),
+  z.object({
+    type: z.literal('combat:streak'),
+    streak: z.enum(['uav', 'turret', 'orbital']),
+    target: z.tuple([z.number().finite(), z.number().finite(), z.number().finite()]).optional(),
+  }),
   z.object({ type: z.literal('match:rematch') }),
 ]);
 
@@ -287,6 +356,47 @@ function sanitizeLoadout(loadout: LoadoutSelection): LoadoutSelection {
   };
 }
 
+function sanitizeAttachments(
+  raw?: Record<string, WeaponAttachmentSelection>
+): Record<string, WeaponAttachmentSelection> {
+  if (!raw || typeof raw !== 'object') return {};
+  const clean: Record<string, WeaponAttachmentSelection> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!WEAPON_MAP.has(k) || !v || typeof v !== 'object') continue;
+    clean[k] = {
+      optic: String(v.optic || 'iron').slice(0, 32),
+      muzzle: String(v.muzzle || 'standard').slice(0, 32),
+      mag: String(v.mag || 'standard').slice(0, 32),
+      underbarrel: String(v.underbarrel || 'standard').slice(0, 32),
+    };
+  }
+  return clean;
+}
+
+function sanitizePerks(raw?: PerkSelection): PerkSelection {
+  return {
+    mobility: (raw?.mobility ?? DEFAULT_PERKS.mobility) as PerkId,
+    handling: (raw?.handling ?? DEFAULT_PERKS.handling) as PerkId,
+    survivor: (raw?.survivor ?? DEFAULT_PERKS.survivor) as PerkId,
+  };
+}
+
+function resetRoomCombatEntities(room: ServerRoom): void {
+  room.destroyedBlocks.clear();
+  room.blockHp.clear();
+  const arena = getArenaById(room.mapId);
+  for (const b of arena.blocks) {
+    if (b.id && b.destructible) {
+      room.blockHp.set(b.id, b.maxHp ?? 120);
+    }
+  }
+  room.turrets = [];
+  room.orbitalStrikes = [];
+  room.uavUntilBlue = 0;
+  room.uavUntilRed = 0;
+  room.uavUntilPlayers = {};
+}
+
 function roomToSnapshot(room: ServerRoom): RoomSnapshot {
   const players: NetPlayerState[] = Array.from(room.players.values()).map((p) => ({
     id: p.id,
@@ -306,6 +416,8 @@ function roomToSnapshot(room: ServerRoom): RoomSnapshot {
     skinId: p.skinId,
     loadout: p.loadout,
     skins: p.skins,
+    attachments: p.attachments,
+    perks: p.perks,
     ready: p.ready,
     isBot: p.isBot,
     connected: p.connected,
@@ -341,6 +453,32 @@ function roomToSnapshot(room: ServerRoom): RoomSnapshot {
     killFeed: room.killFeed.slice(-5),
     projectiles: room.projectiles,
     kothHill: room.kothHill,
+    destroyedBlocks: Array.from(room.destroyedBlocks),
+    turrets: room.turrets.map((t) => ({
+      id: t.id,
+      ownerId: t.ownerId,
+      team: t.team,
+      x: t.x,
+      y: t.y,
+      z: t.z,
+      yaw: Number(t.yaw.toFixed(4)),
+      hp: t.hp,
+      maxHp: t.maxHp,
+      expiresAt: t.expiresAt,
+    })),
+    orbitalStrikes: room.orbitalStrikes.map((o) => ({
+      id: o.id,
+      ownerId: o.ownerId,
+      team: o.team,
+      x: o.x,
+      y: o.y,
+      z: o.z,
+      impactAt: o.impactAt,
+      expiresAt: o.expiresAt,
+    })),
+    uavUntilBlue: room.uavUntilBlue,
+    uavUntilRed: room.uavUntilRed,
+    uavUntilPlayers: room.uavUntilPlayers,
     serverTime: Date.now(),
   };
 }
@@ -447,6 +585,13 @@ function createRoom(mode: GameMode, hostClient: ConnectedClient, isPrivate: bool
     roundReason: '',
     killFeed: [],
     projectiles: [],
+    destroyedBlocks: new Set(),
+    blockHp: new Map(),
+    turrets: [],
+    orbitalStrikes: [],
+    uavUntilBlue: 0,
+    uavUntilRed: 0,
+    uavUntilPlayers: {},
     kothHill: mode === 'koth' ? createInitialKothHill(arena.id) : null,
     kothAccumBlue: 0,
     kothAccumRed: 0,
@@ -454,6 +599,7 @@ function createRoom(mode: GameMode, hostClient: ConnectedClient, isPrivate: bool
     lastSnapshotAt: 0,
     rewardsSent: false,
   };
+  resetRoomCombatEntities(room);
 
   rooms.set(roomCode, room);
   addClientToRoom(room, hostClient);
@@ -503,6 +649,8 @@ function addClientToRoom(room: ServerRoom, client: ConnectedClient, forcedTeam?:
     skinId: client.skins.primary,
     loadout: sanitizeLoadout(client.loadout),
     skins: { ...DEFAULT_SKINS, ...client.skins },
+    attachments: client.attachments,
+    perks: client.perks,
     ready: true,
     isBot: false,
     connected: true,
@@ -516,6 +664,8 @@ function addClientToRoom(room: ServerRoom, client: ConnectedClient, forcedTeam?:
     lastFireAt: {},
     disconnectedAt: null,
     respawnAt: null,
+    streakKills: 0,
+    unlockedStreaks: new Set(),
   };
 
   room.players.set(client.playerId, player);
@@ -684,6 +834,8 @@ function makeBotPlayer(id: string, callsign: string, team: TeamId): InternalPlay
     lastFireAt: {},
     disconnectedAt: null,
     respawnAt: null,
+    streakKills: 0,
+    unlockedStreaks: new Set(),
     botStrafeDir: 1,
     botStrafeTimer: 1.5,
     botFireTimer: 0.6,
@@ -742,8 +894,46 @@ function startCountdown(room: ServerRoom): void {
   room.suddenDeathRadius = arena.suddenDeathRadius;
   room.timeRemainingSec = room.settings.roundTimeSec;
   room.roundReason = '';
+  resetRoomCombatEntities(room);
   spawnPlayersForRound(room);
   broadcastRoom(room, { type: 'room:snapshot', room: roomToSnapshot(room) });
+}
+
+function damageDestructibleBlock(room: ServerRoom, block: ArenaBlock, dmg: number, coverMult = 1): void {
+  if (!block.id || !block.destructible || room.destroyedBlocks.has(block.id)) return;
+  const cur = room.blockHp.get(block.id) ?? block.maxHp ?? 120;
+  const next = cur - Math.max(1, dmg * coverMult);
+  room.blockHp.set(block.id, next);
+  if (next <= 0) {
+    room.destroyedBlocks.add(block.id);
+    broadcastRoom(room, {
+      type: 'combat:blockDestroyed',
+      blockId: block.id,
+      x: block.x,
+      y: block.y + block.h * 0.5,
+      z: block.z,
+    });
+  }
+}
+
+function damageNearbyDestructibleBlocks(
+  room: ServerRoom,
+  arena: ArenaSpec,
+  x: number,
+  y: number,
+  z: number,
+  radius: number,
+  baseDamage: number,
+  coverMult = 1
+): void {
+  for (const b of arena.blocks) {
+    if (!b.id || !b.destructible || room.destroyedBlocks.has(b.id)) continue;
+    const d = Math.hypot(b.x - x, b.y + b.h * 0.5 - y, b.z - z);
+    if (d <= radius) {
+      const falloff = 1 - d / (radius + 0.5);
+      damageDestructibleBlock(room, b, baseDamage * Math.max(0.25, falloff), coverMult);
+    }
+  }
 }
 
 function applyDamage(
@@ -754,13 +944,19 @@ function applyDamage(
   headshot: boolean,
   weaponName: string,
   hitPoint: [number, number, number],
-  isMeleeKillCheck = false
+  isMeleeKillCheck = false,
+  isExplosive = false
 ): void {
   if (!target.alive || (room.phase !== 'playing' && room.phase !== 'sudden-death')) return;
   const isFfa = room.mode === 'ffa' || room.mode === 'gun-game';
   if (!isFfa && attacker.team === target.team && attacker.id !== target.id) return;
 
-  const actualDmg = Math.min(target.hp, Math.max(1, Math.round(damage)));
+  let adjustedDamage = damage;
+  if (isExplosive && target.perks?.survivor === 'flak-jacket') {
+    adjustedDamage *= 0.65;
+  }
+
+  const actualDmg = Math.min(target.hp, Math.max(1, Math.round(adjustedDamage)));
   target.hp -= actualDmg;
   if (attacker.id !== target.id) {
     attacker.damage += actualDmg;
@@ -771,9 +967,20 @@ function applyDamage(
     target.hp = 0;
     target.alive = false;
     target.deaths += 1;
+    target.streakKills = 0;
+    target.unlockedStreaks.clear();
     if (attacker.id !== target.id) {
       attacker.kills += 1;
       if (headshot) attacker.headshots += 1;
+      if (attacker.perks?.survivor === 'quick-fix' && attacker.alive) {
+        attacker.hp = Math.min(attacker.maxHp, attacker.hp + 45);
+      }
+      attacker.streakKills += 1;
+      for (const s of ['uav', 'turret', 'orbital'] as StreakId[]) {
+        if (attacker.streakKills === getStreakCost(s, attacker.perks)) {
+          attacker.unlockedStreaks.add(s);
+        }
+      }
     }
 
     const evt: KillFeedEvent = {
@@ -944,7 +1151,9 @@ function finishMatch(room: ServerRoom, winnerTeam: TeamId | 'draw', winnerPlayer
 function detonateProjectile(room: ServerRoom, arena: ArenaSpec, proj: ActiveProjectile): void {
   const weapon = getWeaponById(proj.weaponId);
   const owner = room.players.get(proj.ownerId);
-  const radius = weapon.blastRadius ?? 6.5;
+  const demoMult = owner?.perks?.handling === 'demolitionist' ? 1.18 : 1;
+  const coverMult = owner?.perks?.handling === 'demolitionist' ? 1.6 : 1;
+  const radius = (weapon.blastRadius ?? 6.5) * demoMult;
 
   broadcastRoom(room, {
     type: 'combat:explosion',
@@ -956,6 +1165,10 @@ function detonateProjectile(room: ServerRoom, arena: ArenaSpec, proj: ActiveProj
     radius,
     ownerId: proj.ownerId,
   });
+
+  if (weapon.damage > 0) {
+    damageNearbyDestructibleBlocks(room, arena, proj.x, proj.y, proj.z, radius, weapon.damage * 1.4, coverMult);
+  }
 
   for (const target of room.players.values()) {
     if (!target.alive) continue;
@@ -985,13 +1198,12 @@ function detonateProjectile(room: ServerRoom, arena: ArenaSpec, proj: ActiveProj
         });
       }
       if (isEnemy && owner && weapon.damage > 0) {
-        applyDamage(room, owner, target, weapon.damage * (0.35 + 0.65 * falloff), false, weapon.name, [target.x, target.y + 1, target.z]);
+        applyDamage(room, owner, target, weapon.damage * (0.35 + 0.65 * falloff), false, weapon.name, [target.x, target.y + 1, target.z], false, true);
       }
     } else if (isEnemy && owner && weapon.damage > 0) {
-      applyDamage(room, owner, target, weapon.damage * (0.25 + 0.75 * falloff), false, weapon.name, [target.x, target.y + 1, target.z]);
+      applyDamage(room, owner, target, weapon.damage * (0.25 + 0.75 * falloff), false, weapon.name, [target.x, target.y + 1, target.z], false, true);
     }
   }
-  void arena;
 }
 
 function tickBots(room: ServerRoom, arena: ArenaSpec, dt: number): void {
@@ -1057,7 +1269,7 @@ function tickBots(room: ServerRoom, arena: ArenaSpec, dt: number): void {
       const dirX = dx / dirLen;
       const dirY = (targetY - originY) / dirLen;
       const dirZ = dz / dirLen;
-      const wallDist = raycastArena(arena, bot.x, originY, bot.z, dirX, dirY, dirZ, dist);
+      const wallDist = raycastArena(arena, bot.x, originY, bot.z, dirX, dirY, dirZ, dist, room.destroyedBlocks);
       if (wallDist === null) {
         bot.botFireTimer = fireInterval * (0.8 + Math.random() * 0.5);
         const sdx = dirX + (Math.random() - 0.5) * accuracySpread;
@@ -1237,12 +1449,93 @@ function tickAllRooms(): void {
         const proj = room.projectiles[i];
         const pos = { x: proj.x, y: proj.y, z: proj.z };
         const vel = { x: proj.vx, y: proj.vy, z: proj.vz };
-        stepProjectile(arena, pos, vel, dt);
+        stepProjectile(arena, pos, vel, dt, 0.22, room.destroyedBlocks);
         proj.x = pos.x; proj.y = pos.y; proj.z = pos.z;
         proj.vx = vel.x; proj.vy = vel.y; proj.vz = vel.z;
         if (now >= proj.detonateAt) {
           room.projectiles.splice(i, 1);
           detonateProjectile(room, arena, proj);
+        }
+      }
+
+      // Tick Sentry Turrets
+      for (let i = room.turrets.length - 1; i >= 0; i--) {
+        const t = room.turrets[i];
+        if (t.hp <= 0 || now >= t.expiresAt) {
+          room.turrets.splice(i, 1);
+          continue;
+        }
+        const owner = room.players.get(t.ownerId);
+        let bestTarget: InternalPlayer | null = null;
+        let bestDist = 28;
+        const isFfa = room.mode === 'ffa' || room.mode === 'gun-game';
+        for (const p of room.players.values()) {
+          if (!p.alive || p.id === t.ownerId) continue;
+          if (!isFfa && p.team === t.team) continue;
+          const d = Math.hypot(p.x - t.x, p.y + 1.0 - (t.y + 1.05), p.z - t.z);
+          if (d < bestDist && hasLineOfSight(arena, t.x, t.y + 1.05, t.z, p.x, p.y + 1.15, p.z, room.destroyedBlocks)) {
+            bestDist = d;
+            bestTarget = p;
+          }
+        }
+        if (bestTarget) {
+          const dx = bestTarget.x - t.x;
+          const dz = bestTarget.z - t.z;
+          t.yaw = Math.atan2(-dx, -dz);
+          if (now - t.lastFireAt >= 480) {
+            t.lastFireAt = now;
+            const endPt: [number, number, number] = [bestTarget.x, bestTarget.y + 1.1, bestTarget.z];
+            broadcastRoom(room, {
+              type: 'combat:shot',
+              shooterId: t.id,
+              origin: [t.x, t.y + 1.05, t.z],
+              endPoints: [endPt],
+              weaponId: 'pulse-smg9',
+            });
+            if (owner) {
+              applyDamage(room, owner, bestTarget, 14, false, 'Sentry Turret', endPt);
+            }
+          }
+        } else {
+          t.yaw += dt * 0.9;
+        }
+      }
+
+      // Tick Orbital Strikes
+      for (let i = room.orbitalStrikes.length - 1; i >= 0; i--) {
+        const s = room.orbitalStrikes[i];
+        if (!s.detonated && now >= s.impactAt) {
+          s.detonated = true;
+          const owner = room.players.get(s.ownerId);
+          const demoMult = owner?.perks?.handling === 'demolitionist' ? 1.18 : 1;
+          const coverMult = owner?.perks?.handling === 'demolitionist' ? 1.6 : 1;
+          const radius = 8.5 * demoMult;
+          broadcastRoom(room, {
+            type: 'combat:explosion',
+            id: s.id,
+            weaponId: 'rpg-7',
+            x: s.x,
+            y: s.y + 0.5,
+            z: s.z,
+            radius,
+            ownerId: s.ownerId,
+          });
+          damageNearbyDestructibleBlocks(room, arena, s.x, s.y + 0.5, s.z, radius, 160, coverMult);
+          const isFfa = room.mode === 'ffa' || room.mode === 'gun-game';
+          for (const target of room.players.values()) {
+            if (!target.alive) continue;
+            const d = Math.hypot(target.x - s.x, target.z - s.z);
+            if (d <= radius) {
+              const isEnemy = target.id !== s.ownerId && (isFfa || target.team !== s.team);
+              if (isEnemy && owner) {
+                const dmg = Math.max(35, 130 * (1 - d / (radius + 0.5)));
+                applyDamage(room, owner, target, dmg, false, 'Orbital Strike', [target.x, target.y + 1, target.z], false, true);
+              }
+            }
+          }
+        }
+        if (now >= s.expiresAt) {
+          room.orbitalStrikes.splice(i, 1);
         }
       }
 
@@ -1317,6 +1610,8 @@ async function main() {
         const cleanName = sanitizeCallsign(msg.callsign);
         const cleanLoadout = sanitizeLoadout(msg.loadout);
         const cleanSkins: SkinSelection = { ...DEFAULT_SKINS, ...msg.skins };
+        const cleanAttachments = sanitizeAttachments(msg.attachments);
+        const cleanPerks = sanitizePerks(msg.perks);
 
         let activeRoomCode: string | undefined;
         let reconnectToken = crypto.randomBytes(18).toString('hex');
@@ -1346,6 +1641,8 @@ async function main() {
           callsign: cleanName,
           loadout: cleanLoadout,
           skins: cleanSkins,
+          attachments: cleanAttachments,
+          perks: cleanPerks,
           mmr: msg.mmr ?? 1000,
           prestige: msg.prestige ?? 0,
           reconnectToken,
@@ -1481,11 +1778,15 @@ async function main() {
         case 'lobby:loadout': {
           client.loadout = sanitizeLoadout(msg.loadout);
           client.skins = { ...DEFAULT_SKINS, ...msg.skins };
+          if (msg.attachments) client.attachments = sanitizeAttachments(msg.attachments);
+          if (msg.perks) client.perks = sanitizePerks(msg.perks);
           const room = client.roomCode ? rooms.get(client.roomCode) : undefined;
           const p = room?.players.get(client.playerId);
           if (room && p) {
             p.loadout = client.loadout;
             p.skins = client.skins;
+            p.attachments = client.attachments;
+            p.perks = client.perks;
             broadcastRoom(room, { type: 'room:snapshot', room: roomToSnapshot(room) });
           }
           break;
@@ -1659,9 +1960,14 @@ async function main() {
           if (!room || !shooter || !shooter.alive) return;
           if (room.phase !== 'playing' && room.phase !== 'sudden-death') return;
 
-          const weapon = getWeaponById(msg.weaponId);
-          if (weapon.slot === 'melee' || weapon.slot === 'utility') return;
-          if (room.settings.bannedWeapons.includes(weapon.id)) return;
+          const baseWeapon = getWeaponById(msg.weaponId);
+          if (baseWeapon.slot === 'melee' || baseWeapon.slot === 'utility') return;
+          if (room.settings.bannedWeapons.includes(baseWeapon.id)) return;
+          const weapon = resolveWeaponWithAttachments(
+            baseWeapon,
+            getWeaponAttachments(baseWeapon.id, shooter.attachments),
+            shooter.perks
+          );
 
           const now = Date.now();
           const last = shooter.lastFireAt[weapon.id] ?? 0;
@@ -1702,6 +2008,7 @@ async function main() {
               origin: [ox, oy, oz],
               endPoints: [[ox + baseDx * 12, oy + baseDy * 12, oz + baseDz * 12]],
               weaponId: weapon.id,
+              suppressed: weapon.suppressed,
             });
             break;
           }
@@ -1716,8 +2023,8 @@ async function main() {
             const ndy = dy / dl;
             const ndz = dz / dl;
 
-            const wallHit = raycastArena(arena, ox, oy, oz, ndx, ndy, ndz, weapon.range);
-            const maxDist = wallHit ?? weapon.range;
+            const wallHit = raycastArenaDetailed(arena, ox, oy, oz, ndx, ndy, ndz, weapon.range, room.destroyedBlocks);
+            const maxDist = wallHit?.dist ?? weapon.range;
 
             let bestTarget: InternalPlayer | null = null;
             let bestDist = maxDist;
@@ -1737,12 +2044,39 @@ async function main() {
               }
             }
 
+            // Also check hostile Sentry Turrets
+            let hitTurret: InternalTurret | null = null;
+            for (const t of room.turrets) {
+              if (t.hp <= 0) continue;
+              if (room.mode !== 'ffa' && room.mode !== 'gun-game' && t.team === shooter.team) continue;
+              const ocx = ox - t.x;
+              const ocy = oy - (t.y + 0.8);
+              const ocz = oz - t.z;
+              const bCoef = ocx * ndx + ocy * ndy + ocz * ndz;
+              const cCoef = ocx * ocx + ocy * ocy + ocz * ocz - 0.72 * 0.72;
+              const disc = bCoef * bCoef - cCoef;
+              if (disc >= 0) {
+                const distT = -bCoef - Math.sqrt(disc);
+                if (distT >= 0 && distT < bestDist) {
+                  bestDist = distT;
+                  bestTarget = null;
+                  hitTurret = t;
+                }
+              }
+            }
+
             const endPt: [number, number, number] = [ox + ndx * bestDist, oy + ndy * bestDist, oz + ndz * bestDist];
             endPoints.push(endPt);
 
             if (bestTarget) {
               const dmg = computeWeaponDamage(weapon, bestDist, bestHead);
               applyDamage(room, shooter, bestTarget, dmg, bestHead, weapon.name, endPt);
+            } else if (hitTurret) {
+              const dmg = computeWeaponDamage(weapon, bestDist, false) * weapon.coverDamageMult;
+              hitTurret.hp = Math.max(0, hitTurret.hp - Math.round(dmg));
+            } else if (wallHit?.block?.destructible && Math.abs(wallHit.dist - bestDist) < 0.05) {
+              const dmg = computeWeaponDamage(weapon, bestDist, false);
+              damageDestructibleBlock(room, wallHit.block, dmg, weapon.coverDamageMult);
             }
           }
 
@@ -1752,6 +2086,7 @@ async function main() {
             origin: [ox, oy, oz],
             endPoints,
             weaponId: weapon.id,
+            suppressed: weapon.suppressed,
           });
           break;
         }
@@ -1770,6 +2105,7 @@ async function main() {
           const mRange = (weapon.meleeRange ?? 3.2) + 0.8;
           const dl = Math.hypot(msg.dir[0], msg.dir[1], msg.dir[2]) || 1;
           const ndx = msg.dir[0] / dl;
+          const ndy = msg.dir[1] / dl;
           const ndz = msg.dir[2] / dl;
 
           for (const target of room.players.values()) {
@@ -1784,6 +2120,22 @@ async function main() {
                 applyDamage(room, shooter, target, weapon.damage, false, weapon.name, [target.x, target.y + 1.2, target.z], true);
               }
             }
+          }
+
+          const arena = getArenaById(room.mapId);
+          const meleeBlockHit = raycastArenaDetailed(
+            arena,
+            msg.origin[0],
+            msg.origin[1],
+            msg.origin[2],
+            ndx,
+            ndy,
+            ndz,
+            mRange,
+            room.destroyedBlocks
+          );
+          if (meleeBlockHit?.block?.destructible) {
+            damageDestructibleBlock(room, meleeBlockHit.block, weapon.damage * 1.4, shooter.perks?.handling === 'demolitionist' ? 1.6 : 1);
           }
           break;
         }
@@ -1829,6 +2181,73 @@ async function main() {
           // Client-synced reload event hook (no state mutation required beyond keeping slot honest)
           break;
         }
+        case 'combat:streak': {
+          const room = client.roomCode ? rooms.get(client.roomCode) : undefined;
+          const shooter = room?.players.get(client.playerId);
+          if (!room || !shooter || !shooter.alive) return;
+          if (room.phase !== 'playing' && room.phase !== 'sudden-death') return;
+          if (!shooter.unlockedStreaks.has(msg.streak)) return;
+
+          shooter.unlockedStreaks.delete(msg.streak);
+          const now = Date.now();
+          const arena = getArenaById(room.mapId);
+          let sx = shooter.x;
+          let sy = shooter.y;
+          let sz = shooter.z;
+
+          if (msg.streak === 'uav') {
+            if (shooter.team === 'blue') room.uavUntilBlue = Math.max(room.uavUntilBlue, now + 12000);
+            else if (shooter.team === 'red') room.uavUntilRed = Math.max(room.uavUntilRed, now + 12000);
+            else room.uavUntilPlayers[shooter.id] = now + 12000;
+          } else if (msg.streak === 'turret') {
+            sx = Math.max(-arena.halfW + 1.2, Math.min(arena.halfW - 1.2, shooter.x + -Math.sin(shooter.yaw) * 1.9));
+            sz = Math.max(-arena.halfD + 1.2, Math.min(arena.halfD - 1.2, shooter.z + -Math.cos(shooter.yaw) * 1.9));
+            sy = getFloorHeightAt(arena, sx, sz, shooter.y + 1.0, 0.4, room.destroyedBlocks);
+            room.turrets.push({
+              id: `tur-${now}-${Math.random().toString(36).slice(2, 5)}`,
+              ownerId: shooter.id,
+              team: shooter.team,
+              x: sx,
+              y: sy,
+              z: sz,
+              yaw: shooter.yaw,
+              hp: 180,
+              maxHp: 180,
+              expiresAt: now + 22000,
+              lastFireAt: 0,
+            });
+          } else if (msg.streak === 'orbital') {
+            const rawX = msg.target?.[0] ?? shooter.x + -Math.sin(shooter.yaw) * 14;
+            const rawZ = msg.target?.[2] ?? shooter.z + -Math.cos(shooter.yaw) * 14;
+            sx = Math.max(-arena.halfW + 1.5, Math.min(arena.halfW - 1.5, rawX));
+            sz = Math.max(-arena.halfD + 1.5, Math.min(arena.halfD - 1.5, rawZ));
+            sy = getFloorHeightAt(arena, sx, sz, 12, 0.3, room.destroyedBlocks);
+            room.orbitalStrikes.push({
+              id: `orb-${now}-${Math.random().toString(36).slice(2, 5)}`,
+              ownerId: shooter.id,
+              team: shooter.team,
+              x: sx,
+              y: sy,
+              z: sz,
+              impactAt: now + 1350,
+              expiresAt: now + 2400,
+              detonated: false,
+            });
+          }
+
+          broadcastRoom(room, {
+            type: 'combat:streakTriggered',
+            playerId: shooter.id,
+            callsign: shooter.callsign,
+            team: shooter.team,
+            streak: msg.streak,
+            x: sx,
+            y: sy,
+            z: sz,
+          });
+          broadcastRoom(room, { type: 'room:snapshot', room: roomToSnapshot(room) });
+          break;
+        }
         case 'match:rematch': {
           const room = client.roomCode ? rooms.get(client.roomCode) : undefined;
           if (!room || room.phase !== 'match-end') return;
@@ -1839,11 +2258,14 @@ async function main() {
           room.winnerTeam = null;
           room.winnerPlayerId = null;
           room.rewardsSent = false;
+          resetRoomCombatEntities(room);
           for (const p of room.players.values()) {
             p.kills = 0;
             p.deaths = 0;
             p.damage = 0;
             p.headshots = 0;
+            p.streakKills = 0;
+            p.unlockedStreaks.clear();
             if (room.mode === 'gun-game') {
               p.gunTier = 0;
               p.weaponId = GUN_GAME_LADDER[0];

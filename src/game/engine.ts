@@ -62,7 +62,7 @@ import {
 } from '../shared/weapons';
 import { soundEngine } from './audio';
 import { buildHubProps, drawLeaderboardCanvas, type HubSceneHandle } from './hubProps';
-import { buildCharacterRig, buildTurretRig, buildWeaponModel, type CharacterRig, type TurretRig } from './models';
+import { attachOverheadBadge, buildCharacterRig, buildTurretRig, buildWeaponModel, type CharacterRig, type TurretRig } from './models';
 import { createMaterialLibrary, type MaterialLibrary } from './textures';
 
 export interface FloatingDamage {
@@ -1581,9 +1581,11 @@ export class BlockfrontEngine {
       if (p.id === this.localPlayerId) continue;
       seenIds.add(p.id);
       let entry = this.remoteRigs.get(p.id);
+      const isEnemy = this.isOpposingTeam(this.localTeam, this.localPlayerId, p.team, p.id);
       if (!entry) {
         const w = getWeaponById(p.weaponId);
         const rig = buildCharacterRig(p.team, w, this.matLib);
+        attachOverheadBadge(rig, p.callsign, p.team, isEnemy);
         this.actorsGroup.add(rig.root);
         entry = { rig, targetPos: new THREE.Vector3(p.x, p.y, p.z), targetYaw: p.yaw, state: p, walkPhase: 0, hitFlashAt: 0 };
         rig.root.position.set(p.x, p.y, p.z);
@@ -1592,6 +1594,9 @@ export class BlockfrontEngine {
         entry.targetPos.set(p.x, p.y, p.z);
         entry.targetYaw = p.yaw;
         entry.state = p;
+        if (entry.rig.overheadTeam !== p.team) {
+          attachOverheadBadge(entry.rig, p.callsign, p.team, isEnemy);
+        }
         if (entry.rig.currentWeaponId !== p.weaponId) {
           this.swapRigWeapon(entry.rig, p.weaponId, p.attachments?.[p.weaponId]);
         }
@@ -1602,6 +1607,11 @@ export class BlockfrontEngine {
     }
     for (const [id, entry] of this.remoteRigs.entries()) {
       if (!seenIds.has(id)) {
+        if (entry.rig.overheadBadge) {
+          const mat = entry.rig.overheadBadge.material as THREE.SpriteMaterial;
+          mat.map?.dispose();
+          mat.dispose();
+        }
         this.actorsGroup.remove(entry.rig.root);
         this.remoteRigs.delete(id);
       }

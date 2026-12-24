@@ -48,14 +48,14 @@ export function WeaponPickModal({
       else if (e.code === 'Digit2') setSlot('secondary');
       else if (e.code === 'Digit3') setSlot('melee');
       else if (e.code === 'Digit4') setSlot('utility');
-      else if (e.code === 'Enter') {
+      else if (e.code === 'Enter' && !isReady) {
         e.preventDefault();
         onLockIn();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onLockIn]);
+  }, [onLockIn, isReady]);
 
   const weapons = getWeaponsBySlot(slot);
   const clamped = Math.max(0, Math.min(totalSec, timeRemainingSec));
@@ -127,35 +127,43 @@ export function WeaponPickModal({
         </div>
 
         {/* Online Players Lock-In Strip */}
-        {players && players.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-[#0b1120] px-6 py-2">
-            {players.map((p) => {
-              const isMe = p.id === localPlayerId;
-              const locked = p.isBot || p.ready;
-              return (
-                <div
-                  key={p.id}
-                  className={`flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs ${
-                    locked
-                      ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300'
-                      : 'border-white/10 bg-slate-900 text-slate-300'
-                  }`}
-                >
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      p.team === 'blue' ? 'bg-blue-400' : p.team === 'red' ? 'bg-red-400' : 'bg-amber-400'
+        {players && players.length > 0 && (() => {
+          const meTeam = players.find((pl) => pl.id === localPlayerId)?.team;
+          return (
+            <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-[#0b1120] px-6 py-2">
+              {players.map((p) => {
+                const isMe = p.id === localPlayerId;
+                const isEnemy = !isMe && p.team !== 'ffa' && meTeam && meTeam !== 'ffa' && p.team !== meTeam;
+                const locked = p.isBot || p.ready;
+                return (
+                  <div
+                    key={p.id}
+                    className={`flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs ${
+                      locked
+                        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300'
+                        : 'border-white/10 bg-slate-900 text-slate-300'
                     }`}
-                  />
-                  <span className={isMe ? 'font-bold text-white' : ''}>
-                    {p.callsign}
-                    {p.isBot ? ' (Bot)' : ''}
-                  </span>
-                  {locked && <Check className="h-3 w-3 text-emerald-400" />}
-                </div>
-              );
-            })}
-          </div>
-        )}
+                  >
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        p.team === 'blue' ? 'bg-blue-400' : p.team === 'red' ? 'bg-red-400' : 'bg-amber-400'
+                      }`}
+                    />
+                    <span className={isMe ? 'font-bold text-white' : ''}>
+                      {p.callsign}
+                      {isMe ? ' (You)' : p.isBot ? ' (Bot)' : isEnemy ? ' (Rival)' : ''}
+                    </span>
+                    {locked ? (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    ) : (
+                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
 
         {/* 4-Slot Equipped Bar */}
         <div className="grid grid-cols-2 gap-2.5 border-b border-white/10 bg-[#111827] px-6 py-3 sm:grid-cols-4">
@@ -256,17 +264,23 @@ export function WeaponPickModal({
             </span>
           </div>
           <button
+            disabled={isReady}
             onClick={() => {
+              if (isReady) return;
               soundEngine.playUiClick();
               onLockIn();
             }}
             className={`rounded-md px-7 py-2.5 text-sm font-extrabold tracking-wide transition-colors whitespace-nowrap ${
               isReady
-                ? 'border border-emerald-500/50 bg-emerald-600/25 text-emerald-300 hover:bg-emerald-600/35'
+                ? 'cursor-default border border-emerald-500/50 bg-emerald-600/20 text-emerald-300'
                 : 'bg-amber-500 text-slate-950 hover:bg-amber-400'
             }`}
           >
-            {isReady ? 'Locked In — Waiting...' : 'Lock In & Start'}
+            {isReady
+              ? players && players.length > 0 && players.every((p) => p.isBot || p.ready)
+                ? 'Both Ready · Launching...'
+                : `Locked In · Waiting (${clockSec}s)`
+              : 'Lock In Loadout'}
           </button>
         </div>
       </div>

@@ -101,6 +101,7 @@ export function MatchHud({
   const bluePlayers = hud.players.filter((p) => p.team === 'blue');
   const redPlayers = hud.players.filter((p) => p.team === 'red');
   const ffaPlayers = hud.players.filter((p) => p.team === 'ffa').sort((a, b) => (b.gunTier ?? b.kills) - (a.gunTier ?? a.kills));
+  const localTeam = hud.players.find((p) => p.id === hud.localPlayerId)?.team;
 
   const isGunGame = hud.mode === 'gun-game';
   const isKoth = hud.mode === 'koth';
@@ -172,7 +173,7 @@ export function MatchHud({
                   </div>
                 )}
                 <div className="flex items-center gap-1 text-[10px] font-medium text-blue-300">
-                  <span>{isFfa ? 'You' : 'Blue'}</span>
+                  <span>{isFfa ? 'You' : localTeam === 'blue' ? 'Blue (YOU)' : 'Blue'}</span>
                   {!isFfa &&
                     bluePlayers.map((p) => (
                       <span key={p.id} className={`h-1.5 w-1.5 rounded-full ${p.alive ? 'bg-sky-300' : 'bg-slate-600'}`} />
@@ -219,7 +220,7 @@ export function MatchHud({
                     redPlayers.map((p) => (
                       <span key={p.id} className={`h-1.5 w-1.5 rounded-full ${p.alive ? 'bg-rose-400' : 'bg-slate-600'}`} />
                     ))}
-                  <span>{isFfa ? 'Leader' : 'Red'}</span>
+                  <span>{isFfa ? 'Leader' : localTeam === 'red' ? 'Red (YOU)' : 'Red'}</span>
                 </div>
               </div>
             </div>

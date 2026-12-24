@@ -76,50 +76,87 @@ export function LobbyModal({
         ? `First to ${room.settings.scoreLimit} Elims`
         : `First to ${room.settings.roundsToWin} rounds`;
 
+    const clockSec = Math.max(0, Math.min(10, Math.ceil(room.timeRemainingSec || 0)));
+    const votePct = Math.max(0, Math.min(100, ((room.timeRemainingSec || 0) / 10) * 100));
+    const isRanked = room.mode.startsWith('ranked-');
+
     return (
       <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/85 p-6">
-        <div className="w-full max-w-4xl rounded-lg border border-white/15 bg-[#0f172a] p-7">
-          <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/10 pb-4">
-            <div>
-              <h2 className="font-display text-4xl font-extrabold text-white">Vote for Next Arena</h2>
-              <p className="text-sm text-slate-400">
-                {getModeTitle(room.mode)} · {goalText} · 150 HP
-              </p>
-            </div>
-            <button
-              onClick={onLeave}
-              className="flex items-center gap-1.5 rounded border border-white/15 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
-            >
-              <LogOut className="h-3.5 w-3.5" /> Leave
-            </button>
+        <div className="w-full max-w-4xl overflow-hidden rounded-lg border border-white/15 bg-[#0f172a]">
+          <div className="h-1.5 w-full bg-slate-800">
+            <div
+              className={`h-full transition-all duration-150 ${
+                clockSec <= 3 ? 'bg-red-500' : clockSec <= 6 ? 'bg-amber-400' : 'bg-sky-400'
+              }`}
+              style={{ width: `${votePct}%` }}
+            />
           </div>
-
-          <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-3">
-            {room.mapOptions.map((mapId) => {
-              const arena = getArenaById(mapId);
-              const selected = myVote === mapId;
-              return (
-                <button
-                  key={mapId}
-                  onClick={() => onVoteMap(mapId)}
-                  className={`flex flex-col items-start rounded-md border p-5 text-left transition-colors ${
-                    selected
-                      ? 'border-amber-400 bg-[#1e293b]'
-                      : 'border-white/10 bg-[#111827] hover:border-white/30'
-                  }`}
-                >
-                  <div
-                    className="mb-3 h-24 w-full rounded-sm border border-white/10"
-                    style={{ background: `linear-gradient(150deg, ${arena.skyTop}, ${arena.groundColor})` }}
-                  />
-                  <div className="flex w-full items-center justify-between">
-                    <span className="font-display text-2xl font-bold text-white">{arena.name}</span>
-                    <span className="font-mono-nums text-sm font-bold text-amber-400">{counts[mapId] ?? 0}</span>
+          <div className="p-7">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
+              <div>
+                <h2 className="font-display text-4xl font-extrabold text-white">Vote for Next Arena</h2>
+                <p className="text-sm text-slate-400">
+                  {getModeTitle(room.mode)} · {goalText} · 150 HP
+                  {isRanked ? ' · No bots · Ties flip a coin' : ' · Ties flip a coin'}
+                </p>
+              </div>
+              <div className="flex items-center gap-4">
+                <div className="text-right">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Voting closes in
                   </div>
-                  <p className="mt-1 text-xs text-slate-400">{arena.tagline}</p>
+                  <div
+                    className={`font-mono-nums text-3xl font-black leading-none ${
+                      clockSec <= 3 ? 'text-red-400' : clockSec <= 6 ? 'text-amber-300' : 'text-white'
+                    }`}
+                  >
+                    {clockSec}s
+                  </div>
+                </div>
+                <button
+                  onClick={onLeave}
+                  className="flex items-center gap-1.5 rounded border border-white/15 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+                >
+                  <LogOut className="h-3.5 w-3.5" /> Leave
                 </button>
-              );
-            })}
+              </div>
+            </div>
+
+            <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-3">
+              {room.mapOptions.map((mapId) => {
+                const arena = getArenaById(mapId);
+                const selected = myVote === mapId;
+                return (
+                  <button
+                    key={mapId}
+                    onClick={() => onVoteMap(mapId)}
+                    className={`flex flex-col items-start rounded-md border p-5 text-left transition-colors ${
+                      selected
+                        ? 'border-amber-400 bg-[#1e293b]'
+                        : 'border-white/10 bg-[#111827] hover:border-white/30'
+                    }`}
+                  >
+                    <div
+                      className="mb-3 h-24 w-full rounded-sm border border-white/10"
+                      style={{ background: `linear-gradient(150deg, ${arena.skyTop}, ${arena.groundColor})` }}
+                    />
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="font-display text-2xl font-bold text-white">{arena.name}</span>
+                      <span className="flex items-center gap-1 font-mono-nums text-sm font-bold text-amber-400">
+                        {selected && <Check className="h-4 w-4 text-emerald-400" />}
+                        {counts[mapId] ?? 0}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-400">{arena.tagline}</p>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-4 text-xs text-slate-400">
+              {myVote
+                ? `Vote locked on ${getArenaById(myVote).name} — waiting for other players or timer.`
+                : 'Click an arena card to cast your vote.'}
+            </div>
           </div>
         </div>
       </div>
@@ -213,12 +250,14 @@ export function LobbyModal({
                   <div key={grp.team} className="rounded border border-white/10 bg-[#111827] p-4">
                     <div className="mb-2 flex items-center justify-between">
                       <span className={`text-xs font-semibold ${grp.color}`}>{grp.label} ({grp.list.length})</span>
-                      <button
-                        onClick={() => onSwitchTeam(grp.team)}
-                        className="text-xs text-slate-400 underline-offset-2 hover:text-white hover:underline"
-                      >
-                        Join
-                      </button>
+                      {!room.mode.startsWith('ranked-') && (
+                        <button
+                          onClick={() => onSwitchTeam(grp.team)}
+                          className="text-xs text-slate-400 underline-offset-2 hover:text-white hover:underline"
+                        >
+                          Join
+                        </button>
+                      )}
                     </div>
                     <div className="space-y-1.5">
                       {grp.list.length === 0 ? (
@@ -346,18 +385,20 @@ export function LobbyModal({
               </div>
             </div>
 
-            <label className="flex items-center justify-between rounded border border-white/10 bg-[#0b1120] px-3.5 py-2.5 text-sm">
-              <span>Fill empty slots with AI bots</span>
-              <input
-                type="checkbox"
-                disabled={!isHost}
-                checked={room.settings.botFill}
-                onChange={(e) => onUpdateSettings({ botFill: e.target.checked })}
-                className="h-4 w-4 accent-amber-500"
-              />
-            </label>
+            {!room.mode.startsWith('ranked-') && (
+              <label className="flex items-center justify-between rounded border border-white/10 bg-[#0b1120] px-3.5 py-2.5 text-sm">
+                <span>Fill empty slots with AI bots</span>
+                <input
+                  type="checkbox"
+                  disabled={!isHost}
+                  checked={room.settings.botFill}
+                  onChange={(e) => onUpdateSettings({ botFill: e.target.checked })}
+                  className="h-4 w-4 accent-amber-500"
+                />
+              </label>
+            )}
 
-            {room.settings.botFill && (
+            {!room.mode.startsWith('ranked-') && room.settings.botFill && (
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-400">Bot Difficulty</label>
                 <div className="grid grid-cols-3 gap-2">

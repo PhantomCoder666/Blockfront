@@ -1265,8 +1265,7 @@ function BlockfrontApp() {
           isReady={Boolean(activeRoom.players.find((p) => p.id === profile.uid)?.ready)}
           onSelectWeapon={handleEquipWeapon}
           onLockIn={() => {
-            const cur = Boolean(activeRoom.players.find((p) => p.id === profile.uid)?.ready);
-            gameNetwork.send({ type: 'lobby:ready', ready: !cur });
+            gameNetwork.send({ type: 'lobby:ready', ready: true });
           }}
           onCancel={() => {
             gameNetwork.send({ type: 'lobby:leave' });

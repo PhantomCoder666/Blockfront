@@ -641,6 +641,74 @@ export interface CharacterRig {
   currentWeaponId: string;
   bodyMat: THREE.MeshStandardMaterial;
   accentMat: THREE.MeshStandardMaterial;
+  overheadBadge?: THREE.Sprite;
+  overheadTeam?: TeamId;
+}
+
+/**
+ * Attaches or updates a crisp camera-facing overhead team chevron + callsign badge above a character rig.
+ */
+export function attachOverheadBadge(rig: CharacterRig, callsign: string, team: TeamId, isEnemy: boolean): void {
+  if (rig.overheadBadge) {
+    rig.body.remove(rig.overheadBadge);
+    const mat = rig.overheadBadge.material as THREE.SpriteMaterial;
+    mat.map?.dispose();
+    mat.dispose();
+    rig.overheadBadge = undefined;
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 68;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const primaryColor = isEnemy ? '#ef4444' : team === 'blue' ? '#38bdf8' : team === 'red' ? '#f87171' : '#fbbf24';
+  const label = callsign.slice(0, 14).toUpperCase();
+
+  // Translucent dark plate behind name
+  ctx.font = 'bold 24px ui-sans-serif, system-ui, sans-serif';
+  const textW = ctx.measureText(label).width;
+  const padX = 16;
+  const boxW = Math.min(244, textW + padX * 2);
+  const boxX = (256 - boxW) / 2;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+  ctx.beginPath();
+  ctx.roundRect(boxX, 6, boxW, 34, 6);
+  ctx.fill();
+  ctx.strokeStyle = primaryColor;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Callsign text
+  ctx.fillStyle = '#f8fafc';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, 128, 24);
+
+  // Team chevron triangle pointing at head
+  ctx.fillStyle = primaryColor;
+  ctx.beginPath();
+  ctx.moveTo(128, 62);
+  ctx.lineTo(116, 46);
+  ctx.lineTo(140, 46);
+  ctx.closePath();
+  ctx.fill();
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.needsUpdate = true;
+  const mat = new THREE.SpriteMaterial({
+    map: texture,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.position.set(0, 2.38, 0);
+  sprite.scale.set(1.55, 0.41, 1);
+  rig.body.add(sprite);
+  rig.overheadBadge = sprite;
+  rig.overheadTeam = team;
 }
 
 /**

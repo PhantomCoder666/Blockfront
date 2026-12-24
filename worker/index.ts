@@ -612,6 +612,9 @@ export class BlockfrontServer extends DurableObject<Env> {
       ...defaultSettingsForMode(mode),
       ...settingsOverride,
     };
+    if (mode.startsWith('ranked-')) {
+      settings.botFill = false;
+    }
     const initialMap = settings.selectedMapId ?? mapOptions[0] ?? 'container-yard';
     const arena = getArenaById(initialMap);
 
@@ -630,7 +633,7 @@ export class BlockfrontServer extends DurableObject<Env> {
       roundNumber: 1,
       scoreBlue: 0,
       scoreRed: 0,
-      timeRemainingSec: settings.roundTimeSec,
+      timeRemainingSec: isPrivate ? settings.roundTimeSec : 10,
       suddenDeathRadius: arena.suddenDeathRadius,
       winnerTeam: null,
       winnerPlayerId: null,
@@ -654,7 +657,7 @@ export class BlockfrontServer extends DurableObject<Env> {
     resetRoomCombatEntities(room);
 
     this.rooms.set(roomCode, room);
-    this.addClientToRoom(room, hostClient);
+    this.addClientToRoom(room, hostClient, (mode === '1v1' || mode === 'ranked-1v1') ? 'blue' : undefined);
     this.ensureTickLoop();
     return room;
   }
@@ -669,6 +672,12 @@ export class BlockfrontServer extends DurableObject<Env> {
     if (!forcedTeam) {
       if (room.mode === 'ffa' || room.mode === 'gun-game') {
         team = 'ffa';
+      } else if (room.mode === '1v1' || room.mode === 'ranked-1v1') {
+        let blueCount = 0;
+        for (const p of room.players.values()) {
+          if (p.team === 'blue') blueCount++;
+        }
+        team = blueCount === 0 ? 'blue' : 'red';
       } else {
         let blueCount = 0;
         let redCount = 0;
@@ -786,12 +795,28 @@ export class BlockfrontServer extends DurableObject<Env> {
         .filter((c): c is ConnectedClient => Boolean(c));
       if (matched.length < needed) break;
 
-      const room = this.createRoom(mode, matched[0], false);
-      for (let i = 1; i < matched.length; i++) {
-        const team: TeamId = mode === 'ffa' || mode === 'gun-game' ? 'ffa' : i % 2 === 1 ? 'red' : 'blue';
-        this.addClientToRoom(room, matched[i], team);
+      if (mode === '1v1' || mode === 'ranked-1v1') {
+        const room = this.createRoom(mode, matched[0], false);
+        const p0 = room.players.get(matched[0].playerId);
+        if (p0) p0.team = 'blue';
+        this.addClientToRoom(room, matched[1], 'red');
+        this.broadcastRoom(room, { type: 'room:snapshot', room: this.roomToSnapshot(room) });
+      } else if (mode === '2v2' || mode === 'ranked-2v2') {
+        const room = this.createRoom(mode, matched[0], false);
+        const p0 = room.players.get(matched[0].playerId);
+        if (p0) p0.team = 'blue';
+        this.addClientToRoom(room, matched[1], 'red');
+        if (matched[2]) this.addClientToRoom(room, matched[2], 'blue');
+        if (matched[3]) this.addClientToRoom(room, matched[3], 'red');
+        this.broadcastRoom(room, { type: 'room:snapshot', room: this.roomToSnapshot(room) });
+      } else {
+        const room = this.createRoom(mode, matched[0], false);
+        for (let i = 1; i < matched.length; i++) {
+          const team: TeamId = mode === 'ffa' || mode === 'gun-game' ? 'ffa' : i % 2 === 1 ? 'red' : 'blue';
+          this.addClientToRoom(room, matched[i], team);
+        }
+        this.broadcastRoom(room, { type: 'room:snapshot', room: this.roomToSnapshot(room) });
       }
-      this.broadcastRoom(room, { type: 'room:snapshot', room: this.roomToSnapshot(room) });
     }
   }
 
@@ -833,7 +858,12 @@ export class BlockfrontServer extends DurableObject<Env> {
   }
 
   private fillBotsIfNeeded(room: ServerRoom): void {
+    // CRITICAL: Ranked modes never allow AI bot fill under any circumstance
+    if (room.mode.startsWith('ranked-')) return;
     if (!room.settings.botFill) return;
+    // If 1v1 already has 2 human players, never spawn bots
+    if (room.mode === '1v1' && room.players.size >= 2) return;
+
     const botNames = ['Unit-Vex', 'Unit-Koda', 'Unit-Nox', 'Unit-Pyre'];
     let bi = 0;
     if (room.mode === 'ffa' || room.mode === 'gun-game') {
@@ -843,7 +873,7 @@ export class BlockfrontServer extends DurableObject<Env> {
       }
       return;
     }
-    const desiredPerTeam = room.mode === '1v1' || room.mode === 'ranked-1v1' ? 1 : 2;
+    const desiredPerTeam = room.mode === '1v1' ? 1 : 2;
     let blueCount = 0;
     let redCount = 0;
     for (const p of room.players.values()) {
@@ -871,14 +901,19 @@ export class BlockfrontServer extends DurableObject<Env> {
       for (const v of Object.values(room.mapVotes)) {
         if (v in counts) counts[v]++;
       }
-      let bestId = room.mapOptions[0] ?? 'container-yard';
       let bestVotes = -1;
+      let topOptions: string[] = [];
       for (const [id, c] of Object.entries(counts)) {
         if (c > bestVotes) {
           bestVotes = c;
-          bestId = id;
+          topOptions = [id];
+        } else if (c === bestVotes) {
+          topOptions.push(id);
         }
       }
+      const bestId = topOptions.length > 0
+        ? topOptions[Math.floor(Math.random() * topOptions.length)]
+        : room.mapOptions[0] ?? 'container-yard';
       room.mapId = bestId;
     }
     room.suddenDeathRadius = getArenaById(room.mapId).suddenDeathRadius;
@@ -1353,9 +1388,12 @@ export class BlockfrontServer extends DurableObject<Env> {
         }
       }
 
-      if (room.phase === 'voting' && now >= room.phaseEndsAt) {
-        this.finalizeMapVote(room);
-        this.startWeaponPick(room);
+      if (room.phase === 'voting') {
+        room.timeRemainingSec = Math.max(0, (room.phaseEndsAt - now) / 1000);
+        if (now >= room.phaseEndsAt) {
+          this.finalizeMapVote(room);
+          this.startWeaponPick(room);
+        }
       } else if (room.phase === 'weapon-pick') {
         room.timeRemainingSec = Math.max(0, (room.phaseEndsAt - now) / 1000);
         if (now >= room.phaseEndsAt) this.startCountdown(room);
@@ -1744,6 +1782,16 @@ export class BlockfrontServer extends DurableObject<Env> {
         const room = client.roomCode ? this.rooms.get(client.roomCode) : undefined;
         const p = room?.players.get(client.playerId);
         if (room && p && room.phase === 'lobby') {
+          if (room.mode.startsWith('ranked-')) {
+            this.sendJson(ws, { type: 'error', message: 'Team switching is disabled in ranked matches.' });
+            return;
+          }
+          const cap = room.mode === '1v1' ? 1 : room.mode === '2v2' ? 2 : 4;
+          const countInDest = Array.from(room.players.values()).filter((other) => other.id !== p.id && other.team === msg.team).length;
+          if (countInDest >= cap) {
+            this.sendJson(ws, { type: 'error', message: `Team is full (max ${cap} per team).` });
+            return;
+          }
           p.team = msg.team;
           this.broadcastRoom(room, { type: 'room:snapshot', room: this.roomToSnapshot(room) });
         }
@@ -1752,7 +1800,11 @@ export class BlockfrontServer extends DurableObject<Env> {
       case 'lobby:updateSettings': {
         const room = client.roomCode ? this.rooms.get(client.roomCode) : undefined;
         if (room && room.hostId === client.playerId && room.phase === 'lobby') {
-          room.settings = { ...room.settings, ...msg.settings };
+          const next = { ...msg.settings };
+          if (room.mode.startsWith('ranked-')) {
+            next.botFill = false;
+          }
+          room.settings = { ...room.settings, ...next };
           if (msg.settings.selectedMapId) {
             room.mapId = getArenaById(msg.settings.selectedMapId).id;
           }
@@ -1931,7 +1983,8 @@ export class BlockfrontServer extends DurableObject<Env> {
           this.startWeaponPick(room);
         } else {
           room.phase = 'voting';
-          room.phaseEndsAt = Date.now() + 9000;
+          room.phaseEndsAt = Date.now() + 10_000;
+          room.timeRemainingSec = 10;
           room.mapVotes = {};
           this.broadcastRoom(room, { type: 'room:snapshot', room: this.roomToSnapshot(room) });
         }
@@ -2266,7 +2319,8 @@ export class BlockfrontServer extends DurableObject<Env> {
         room.phase = 'voting';
         room.mapOptions = pickMapVoteOptions(room.mode, 3);
         room.mapVotes = {};
-        room.phaseEndsAt = Date.now() + 9000;
+        room.phaseEndsAt = Date.now() + 10_000;
+        room.timeRemainingSec = 10;
         this.broadcastRoom(room, { type: 'room:snapshot', room: this.roomToSnapshot(room) });
         break;
       }

@@ -115,16 +115,33 @@ export async function signInWithGoogle(): Promise<User> {
   return cred.user;
 }
 
-export async function signUpWithEmail(email: string, password: string, callsign: string): Promise<User> {
-  const cleanName = sanitizeCallsign(callsign);
-  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-  await updateProfile(cred.user, { displayName: cleanName });
-  await loadOrCreateProfile(cred.user, cleanName);
+const USERNAME_REGEX = /^[a-zA-Z0-9_-]{3,20}$/;
+
+function normalizeUsername(raw: string): string {
+  const cleaned = raw.trim();
+  if (!USERNAME_REGEX.test(cleaned)) {
+    throw new Error('invalid-username');
+  }
+  return cleaned;
+}
+
+function usernameToEmail(username: string): string {
+  return `${username.toLowerCase()}@accounts.blockfront.local`;
+}
+
+export async function signUpWithUsername(username: string, password: string): Promise<User> {
+  const cleanUsername = normalizeUsername(username);
+  const internalEmail = usernameToEmail(cleanUsername);
+  const cred = await createUserWithEmailAndPassword(auth, internalEmail, password);
+  await updateProfile(cred.user, { displayName: cleanUsername });
+  await loadOrCreateProfile(cred.user, cleanUsername);
   return cred.user;
 }
 
-export async function signInWithEmail(email: string, password: string): Promise<User> {
-  const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+export async function signInWithUsername(username: string, password: string): Promise<User> {
+  const cleanUsername = normalizeUsername(username);
+  const internalEmail = usernameToEmail(cleanUsername);
+  const cred = await signInWithEmailAndPassword(auth, internalEmail, password);
   return cred.user;
 }
 

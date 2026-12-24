@@ -204,6 +204,8 @@ function BlockfrontApp() {
   const [inHub, setInHub] = useState(false);
 
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [toast, setToast] = useState<string>('');
   const [previewMapId, setPreviewMapId] = useState('hub-lobby');
@@ -393,6 +395,8 @@ function BlockfrontApp() {
     testFirestoreConnection().catch(() => {});
     const unsub = subscribeAuth(async (user) => {
       if (user) {
+        setIsAuthenticated(true);
+        setShowAuthModal(false);
         try {
           const cloudProfile = await loadOrCreateProfile(user);
           setProfile(cloudProfile);
@@ -414,19 +418,17 @@ function BlockfrontApp() {
           setMatchHistory(matches);
         } catch (err) {
           console.error('Failed to load Firebase profile:', err);
-          notify('Could not sync cloud profile. Playing locally.');
+          notify('Could not sync cloud profile. Please try again.');
+        } finally {
+          setAuthReady(true);
         }
       } else {
-        const guest = loadGuestProfile();
-        setProfile(guest);
+        setIsAuthenticated(false);
         setMatchHistory([]);
-        engineRef.current?.setIdentity(guest.uid, guest.callsign, guest.loadout, guest.skins, guest);
-        gameNetwork.connect({
-          playerId: guest.uid,
-          callsign: guest.callsign,
-          loadout: guest.loadout,
-          skins: guest.skins,
-        });
+        gameNetwork.disconnect();
+        const placeholder = loadGuestProfile();
+        setProfile(placeholder);
+        setAuthReady(true);
       }
     });
     return unsub;
@@ -1275,17 +1277,14 @@ function BlockfrontApp() {
         </div>
       )}
 
-      {/* Auth Modal */}
-      {showAuthModal && (
+      {/* Auth Gate: only Username + Password or Google sign-in */}
+      {authReady && (!isAuthenticated || showAuthModal) && (
         <AuthModal
+          dismissible={isAuthenticated}
           onClose={() => setShowAuthModal(false)}
           onSuccess={() => {
             setShowAuthModal(false);
             notify('Signed in to Blockfront.');
-          }}
-          onContinueGuest={() => {
-            setShowAuthModal(false);
-            notify('Playing as Guest.');
           }}
         />
       )}

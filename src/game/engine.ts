@@ -1,8 +1,9 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { gameNetwork } from '../services/network';
-import { getArenaById } from '../shared/maps';
-import { hasLineOfSight, raycastArena, raycastPlayerHitbox, resolvePlayerPhysics, stepProjectile } from '../shared/physics';
+import { getArenaById, getKothHillsForArena } from '../shared/maps';
+import { GUN_GAME_LADDER } from '../shared/mastery';
+import { getFloorHeightAt, hasLineOfSight, raycastArena, raycastPlayerHitbox, resolvePlayerPhysics, stepProjectile } from '../shared/physics';
 import { calculateMatchRewards } from '../shared/progression';
 import type {
   ActiveProjectile,
@@ -11,6 +12,8 @@ import type {
   GameMode,
   HubInteractPrompt,
   KillFeedEvent,
+  KothHillState,
+  LeaderboardEntry,
   LoadoutSelection,
   MatchPhase,
   NetPlayerState,
@@ -33,6 +36,7 @@ import {
   MAX_PLAYER_HP,
   PLAYER_CROUCH_EYE_HEIGHT,
   PLAYER_EYE_HEIGHT,
+  PLAYER_RADIUS,
   WEAPONS,
 } from '../shared/weapons';
 import { soundEngine } from './audio';
@@ -106,6 +110,23 @@ export interface HudState {
   inspecting: boolean;
   rangeWeaponId: string | null;
   rangeWeaponName: string | null;
+  kothHill: KothHillState | null;
+  gunTier: number;
+  gunMaxTier: number;
+  killcam: null | {
+    killerName: string;
+    weaponName: string;
+    headshot: boolean;
+    remainingSec: number;
+    isFinalKill: boolean;
+  };
+  spectating: null | {
+    targetId: string;
+    targetName: string;
+    targetTeam: TeamId;
+    freeCam: boolean;
+  };
+  weaponBreakdown: Record<string, { kills: number; headshots: number; damage: number }>;
   practiceResult: null | {
     result: 'win' | 'loss' | 'draw';
     scoreFor: number;
@@ -118,7 +139,44 @@ export interface HudState {
     keysEarned: number;
     mapId: string;
     mode: GameMode;
+    mmrDelta?: number;
+    newMmr?: number;
+    weaponBreakdown?: Record<string, { kills: number; headshots: number; damage: number }>;
   };
+}
+
+interface ReplayActorPose {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  crouching: boolean;
+  alive: boolean;
+  weaponId: string;
+}
+
+interface ReplayFrame {
+  t: number;
+  actors: Record<string, ReplayActorPose>;
+}
+
+interface ReplayShotEvent {
+  t: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  ex: number;
+  ey: number;
+  ez: number;
+  color: number;
+}
+
+function lerpAngle(a: number, b: number, t: number): number {
+  let diff = (b - a) % (Math.PI * 2);
+  if (diff > Math.PI) diff -= Math.PI * 2;
+  else if (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
 }
 
 interface TracerFX {
@@ -153,6 +211,7 @@ interface LocalBot {
   deaths: number;
   damage: number;
   headshots: number;
+  gunTier: number;
   strafeDir: number;
   strafeTimer: number;
   fireTimer: number;
@@ -202,6 +261,9 @@ export class BlockfrontEngine {
   private fxGroup: THREE.Group;
   private hubHandle: HubSceneHandle | null = null;
   private zoneMesh: THREE.Mesh;
+  private kothMeshGroup: THREE.Group;
+  private kothRingMat: THREE.MeshBasicMaterial;
+  private kothBeamMat: THREE.MeshBasicMaterial;
   private matLib: MaterialLibrary;
 
   private frameId = 0;
@@ -214,6 +276,7 @@ export class BlockfrontEngine {
   // Game mode state
   private engineMode: 'menu' | 'hub' | 'practice' | 'online' = 'menu';
   private matchMode: GameMode = 'practice';
+  private practiceVariant: 'duel' | 'gun-game' | 'koth' = 'duel';
   private botDifficulty: BotDifficulty = 'skilled';
   private practiceTeamSize = 1;
   private arena: ArenaSpec = getArenaById('hub-lobby');
@@ -230,6 +293,54 @@ export class BlockfrontEngine {
   private roundReason = '';
   private lastCountdownSec = 4;
 
+  // Gun Game & KOTH state
+  private gunGameTier = 0;
+  private gunGameOverrideId: string | null = null;
+  private kothHill: KothHillState | null = null;
+  private kothHillIdx = 0;
+  private kothRotateTimer = 45;
+  private kothPointAccum = 0;
+  private playerRespawnAt = 0;
+  private botRespawnMap = new Map<string, number>();
+
+  // Weapon Mastery breakdown during current match
+  private weaponBreakdown: Record<string, { kills: number; headshots: number; damage: number }> = {};
+
+  // Killcam, Final-Kill Replay & Spectator Mode
+  private replayBuffer: ReplayFrame[] = [];
+  private replayShots: ReplayShotEvent[] = [];
+  private replaySampleAccum = 0;
+  private killcamActive = false;
+  private killcamIsFinal = false;
+  private killcamKillerId = '';
+  private killcamKillerName = '';
+  private killcamWeaponName = '';
+  private killcamHeadshot = false;
+  private killcamFrames: ReplayFrame[] = [];
+  private killcamPlayTimeMs = 0;
+  private killcamLocalRig: CharacterRig | null = null;
+  private killcamLocalWalkPhase = 0;
+  private pendingMatchResult: NonNullable<HudState['practiceResult']> | null = null;
+  private spectatorTargetId: string | null = null;
+  private spectatorFreeCam = false;
+  private spectatorPos = new THREE.Vector3(0, 4, 0);
+  private spectatorYaw = 0;
+  private spectatorPitch = -0.25;
+
+  // Mobile Touch & Auto-Fire state
+  private touchMoveX = 0;
+  private touchMoveY = 0;
+  private touchSprint = false;
+  private touchFireHeld = false;
+  private touchAdsHeld = false;
+  private virtualSlide = false;
+  private autoFireCooldown = 0;
+  private lastTouchInputAt = 0;
+  private lastAimInputAt = 0;
+  private hasCoarsePointer =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(pointer: coarse)').matches || (navigator.maxTouchPoints ?? 0) > 0);
+
   // Local player identity & loadout
   private localPlayerId = 'guest';
   private localCallsign = 'Operator';
@@ -244,6 +355,9 @@ export class BlockfrontEngine {
     crosshairColor: '#22c55e',
     invertY: false,
     showDamageNumbers: true,
+    touchControls: 'auto',
+    autoFire: false,
+    aimAssist: 'auto',
   };
 
   // Local player kinematics
@@ -300,6 +414,7 @@ export class BlockfrontEngine {
 
   // Hub & Cosmetics state
   private profileSnapshot: PlayerProfile | null = null;
+  private leaderboardSnapshot: LeaderboardEntry[] = [];
   private equippedFinisherId = 'prism-shatter';
   private hubPrompt: HubInteractPrompt | null = null;
   private hubTestWeaponId: string | null = null;
@@ -396,6 +511,30 @@ export class BlockfrontEngine {
     this.zoneMesh.visible = false;
     this.scene.add(this.zoneMesh);
 
+    // King of the Hill 3D capture zone beacon
+    this.kothMeshGroup = new THREE.Group();
+    this.kothRingMat = new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+    });
+    const kothRing = new THREE.Mesh(new THREE.RingGeometry(0.88, 1.0, 36), this.kothRingMat);
+    kothRing.rotation.x = -Math.PI / 2;
+    kothRing.position.y = 0.08;
+    this.kothBeamMat = new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.16,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const kothBeam = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 6.5, 32, 1, true), this.kothBeamMat);
+    kothBeam.position.y = 3.25;
+    this.kothMeshGroup.add(kothRing, kothBeam);
+    this.kothMeshGroup.visible = false;
+    this.scene.add(this.kothMeshGroup);
+
     // First-person weapon viewmodel attached to camera
     this.viewmodelGroup = new THREE.Group();
     this.viewmodelGroup.position.set(0.24, -0.22, -0.34);
@@ -433,11 +572,19 @@ export class BlockfrontEngine {
       this.profileSnapshot = profile;
       this.equippedFinisherId = profile.equippedFinisher ?? 'prism-shatter';
       if (this.hubHandle) {
-        drawLeaderboardCanvas(this.hubHandle.leaderboardCanvas, profile);
+        drawLeaderboardCanvas(this.hubHandle.leaderboardCanvas, profile, this.leaderboardSnapshot);
         this.hubHandle.leaderboardTex.needsUpdate = true;
       }
     }
     this.rebuildViewmodel();
+  }
+
+  public updateLeaderboardBoard(leaders: LeaderboardEntry[]) {
+    this.leaderboardSnapshot = leaders.slice(0, 10);
+    if (this.hubHandle) {
+      drawLeaderboardCanvas(this.hubHandle.leaderboardCanvas, this.profileSnapshot, this.leaderboardSnapshot);
+      this.hubHandle.leaderboardTex.needsUpdate = true;
+    }
   }
 
   public setFinisher(finisherId: string) {
@@ -453,6 +600,15 @@ export class BlockfrontEngine {
     this.engineMode = 'menu';
     this.hubPrompt = null;
     this.hubTestWeaponId = null;
+    this.gunGameOverrideId = null;
+    this.kothHill = null;
+    this.kothMeshGroup.visible = false;
+    this.killcamActive = false;
+    this.pendingMatchResult = null;
+    this.spectatorTargetId = null;
+    this.replayBuffer = [];
+    this.replayShots = [];
+    this.removeKillcamLocalRig();
     this.exitPointerLock();
     this.clearMatchEntities();
     this.loadArena(mapId);
@@ -461,6 +617,8 @@ export class BlockfrontEngine {
     this.ads = false;
     this.adsToggle = false;
     this.mouseDownRight = false;
+    this.touchFireHeld = false;
+    this.touchAdsHeld = false;
     this.scopeZoomIndex = 0;
     this.inspectTimer = 0;
     this.camera.fov = this.settings.fov;
@@ -471,12 +629,19 @@ export class BlockfrontEngine {
   public enterHubLobby() {
     soundEngine.unlock();
     this.engineMode = 'hub';
+    this.matchMode = 'practice';
     this.phase = 'playing';
     this.alive = true;
     this.hp = MAX_PLAYER_HP;
     this.killStreak = 0;
     this.hubPrompt = null;
     this.hubTestWeaponId = null;
+    this.gunGameOverrideId = null;
+    this.kothHill = null;
+    this.kothMeshGroup.visible = false;
+    this.killcamActive = false;
+    this.pendingMatchResult = null;
+    this.spectatorTargetId = null;
     this.detachNetworkListener();
     this.clearMatchEntities();
     this.loadArena('hub-lobby');
@@ -530,23 +695,46 @@ export class BlockfrontEngine {
     soundEngine.playInspect();
   }
 
+  private recordWeaponMetric(weaponId: string, opts: { kills?: number; headshots?: number; damage?: number }) {
+    if (!weaponId) return;
+    const prev = this.weaponBreakdown[weaponId] ?? { kills: 0, headshots: 0, damage: 0 };
+    this.weaponBreakdown[weaponId] = {
+      kills: prev.kills + (opts.kills ?? 0),
+      headshots: prev.headshots + (opts.headshots ?? 0),
+      damage: prev.damage + Math.round(opts.damage ?? 0),
+    };
+  }
+
+  private isOpposingTeam(teamA: TeamId, idA: string, teamB: TeamId, idB: string): boolean {
+    if (idA === idB) return false;
+    if (teamA === 'ffa' || teamB === 'ffa') return true;
+    return teamA !== teamB;
+  }
+
   public startPractice(opts: {
     mapId: string;
     difficulty: BotDifficulty;
     teamSize: 1 | 2;
     loadout: LoadoutSelection;
     skins: SkinSelection;
+    practiceMode?: 'duel' | 'gun-game' | 'koth';
   }) {
     soundEngine.unlock();
     this.engineMode = 'practice';
-    this.matchMode = 'practice';
+    this.practiceVariant = opts.practiceMode ?? 'duel';
+    this.matchMode =
+      this.practiceVariant === 'gun-game'
+        ? 'gun-game'
+        : this.practiceVariant === 'koth'
+        ? 'koth'
+        : 'practice';
     this.botDifficulty = opts.difficulty;
     this.practiceTeamSize = opts.teamSize;
     this.loadout = { ...opts.loadout };
     this.skins = { ...opts.skins };
-    this.localTeam = 'blue';
-    this.roundsToWin = 5;
-    this.roundTimeSec = 90;
+    this.localTeam = this.practiceVariant === 'gun-game' ? 'ffa' : 'blue';
+    this.roundsToWin = this.practiceVariant === 'gun-game' ? GUN_GAME_LADDER.length : this.practiceVariant === 'koth' ? 100 : 5;
+    this.roundTimeSec = this.practiceVariant === 'gun-game' ? 240 : this.practiceVariant === 'koth' ? 240 : 90;
     this.roundNumber = 1;
     this.scoreBlue = 0;
     this.scoreRed = 0;
@@ -554,6 +742,22 @@ export class BlockfrontEngine {
     this.localDeaths = 0;
     this.localHeadshots = 0;
     this.localDamage = 0;
+    this.weaponBreakdown = {};
+    this.gunGameTier = 0;
+    this.gunGameOverrideId = this.practiceVariant === 'gun-game' ? GUN_GAME_LADDER[0] : null;
+    this.kothHill = null;
+    this.kothHillIdx = 0;
+    this.kothRotateTimer = 45;
+    this.kothPointAccum = 0;
+    this.playerRespawnAt = 0;
+    this.botRespawnMap.clear();
+    this.replayBuffer = [];
+    this.replayShots = [];
+    this.killcamActive = false;
+    this.removeKillcamLocalRig();
+    this.pendingMatchResult = null;
+    this.spectatorTargetId = null;
+    this.spectatorFreeCam = false;
     this.killFeed = [];
     this.damageNumbers = [];
     this.practiceResult = null;
@@ -570,14 +774,76 @@ export class BlockfrontEngine {
     this.viewmodelGroup.visible = true;
     this.spawnPracticeActors();
     this.resetRoundAmmo();
-    this.equipSlot('primary', true);
-    this.phase = 'weapon-pick';
-    this.phaseTimer = 15.0;
+    if (this.practiceVariant === 'gun-game' && this.gunGameOverrideId) {
+      this.applyGunGameTierWeapon(this.gunGameOverrideId);
+    } else {
+      this.equipSlot('primary', true);
+    }
+
+    if (this.practiceVariant === 'koth') {
+      const hills = getKothHillsForArena(this.arena.id);
+      const h = hills[0];
+      this.kothHill = {
+        x: h.x,
+        y: h.y,
+        z: h.z,
+        radius: h.radius,
+        owner: 'neutral',
+        contested: false,
+        rotatesInSec: 45,
+        index: 0,
+      };
+      this.updateKothVisual(this.kothHill);
+    } else {
+      this.kothMeshGroup.visible = false;
+    }
+
+    if (this.practiceVariant === 'duel') {
+      this.phase = 'weapon-pick';
+      this.phaseTimer = 15.0;
+      this.timeRemainingSec = 15.0;
+      this.exitPointerLock();
+    } else {
+      this.phase = 'countdown';
+      this.phaseTimer = 3.0;
+      this.timeRemainingSec = this.roundTimeSec;
+      this.requestPointerLock();
+    }
     this.lastCountdownSec = 4;
-    this.timeRemainingSec = 15.0;
     this.suddenDeathRadius = this.arena.suddenDeathRadius;
-    this.exitPointerLock();
     this.emitHud();
+  }
+
+  private applyGunGameTierWeapon(weaponId: string) {
+    this.gunGameOverrideId = weaponId;
+    const w = getWeaponById(weaponId);
+    this.activeSlot = w.slot;
+    this.slotAmmo[w.slot] = w.magSize;
+    this.slotReserve[w.slot] = w.slot === 'melee' ? -1 : 999;
+    this.reloading = false;
+    this.ads = false;
+    this.adsToggle = false;
+    this.scopeZoomIndex = 0;
+    this.rebuildViewmodel();
+  }
+
+  private updateKothVisual(hill: KothHillState | null) {
+    if (!hill) {
+      this.kothMeshGroup.visible = false;
+      return;
+    }
+    this.kothMeshGroup.visible = true;
+    this.kothMeshGroup.position.set(hill.x, hill.y, hill.z);
+    this.kothMeshGroup.scale.set(hill.radius, 1, hill.radius);
+    const hex = hill.contested
+      ? 0xf59e0b
+      : hill.owner === 'blue'
+      ? 0x3b82f6
+      : hill.owner === 'red'
+      ? 0xef4444
+      : 0x38bdf8;
+    this.kothRingMat.color.setHex(hex);
+    this.kothBeamMat.color.setHex(hex);
   }
 
   public updateLoadout(loadout: LoadoutSelection, skins: SkinSelection) {
@@ -611,8 +877,19 @@ export class BlockfrontEngine {
     this.clearMatchEntities();
     this.killFeed = [...snapshot.killFeed];
     this.damageNumbers = [];
+    this.weaponBreakdown = {};
+    this.replayBuffer = [];
+    this.replayShots = [];
+    this.killcamActive = false;
+    this.removeKillcamLocalRig();
+    this.pendingMatchResult = null;
+    this.spectatorTargetId = null;
+    this.spectatorFreeCam = false;
+    this.gunGameOverrideId = null;
+    this.kothHill = snapshot.kothHill ?? null;
+    this.updateKothVisual(this.kothHill);
     this.practiceResult = null;
-    this.roundsToWin = snapshot.settings.roundsToWin;
+    this.roundsToWin = snapshot.mode === 'gun-game' ? GUN_GAME_LADDER.length : snapshot.mode === 'koth' ? snapshot.settings.scoreLimit || 100 : snapshot.settings.roundsToWin;
     this.roundTimeSec = snapshot.settings.roundTimeSec;
 
     const me = snapshot.players.find((p) => p.id === this.localPlayerId);
@@ -625,14 +902,169 @@ export class BlockfrontEngine {
       this.pitch = me.pitch;
       this.hp = me.hp;
       this.alive = me.alive;
+      if (snapshot.mode === 'gun-game') {
+        this.gunGameTier = me.gunTier ?? 0;
+        this.gunGameOverrideId = me.weaponId;
+      }
     }
 
     this.resetRoundAmmo();
-    this.equipSlot('primary', true);
+    if (snapshot.mode === 'gun-game' && this.gunGameOverrideId) {
+      this.applyGunGameTierWeapon(this.gunGameOverrideId);
+    } else {
+      this.equipSlot('primary', true);
+    }
     this.attachNetworkListener();
     this.syncOnlineSnapshot(snapshot);
     this.requestPointerLock();
     this.emitHud();
+  }
+
+  public skipKillcam() {
+    if (!this.killcamActive) return;
+    this.finishKillcam();
+  }
+
+  public cycleSpectator(dir = 1) {
+    const pool = this.engineMode === 'online' && this.lastOnlineSnapshot
+      ? this.lastOnlineSnapshot.players.filter((p) => p.id !== this.localPlayerId && p.alive)
+      : this.bots.filter((b) => b.alive).map((b) => ({ id: b.id, callsign: b.callsign, team: b.team }));
+    if (pool.length === 0) return;
+    this.spectatorFreeCam = false;
+    const idx = pool.findIndex((p) => p.id === this.spectatorTargetId);
+    const nextIdx = idx < 0 ? 0 : (idx + dir + pool.length) % pool.length;
+    this.spectatorTargetId = pool[nextIdx].id;
+    this.emitHud();
+  }
+
+  public toggleFreeCam() {
+    this.spectatorFreeCam = !this.spectatorFreeCam;
+    if (this.spectatorFreeCam) {
+      this.spectatorPos.copy(this.camera.position);
+      this.spectatorYaw = this.yaw;
+      this.spectatorPitch = this.pitch;
+    }
+    this.emitHud();
+  }
+
+  // Mobile Touch & Auto-Fire public API
+  public setTouchInput(moveX: number, moveY: number, sprint: boolean) {
+    this.touchMoveX = THREE.MathUtils.clamp(moveX, -1, 1);
+    this.touchMoveY = THREE.MathUtils.clamp(moveY, -1, 1);
+    this.touchSprint = sprint;
+    if (Math.abs(moveX) > 0.05 || Math.abs(moveY) > 0.05 || sprint) {
+      this.lastTouchInputAt = performance.now();
+    }
+  }
+
+  public addTouchLook(dx: number, dy: number) {
+    if (this.engineMode === 'menu') return;
+    const now = performance.now();
+    this.lastTouchInputAt = now;
+    if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+      this.lastAimInputAt = now;
+    }
+    const baseTan = Math.tan(THREE.MathUtils.degToRad(this.settings.fov / 2));
+    const curTan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    const zoomRatio = baseTan > 0 ? Math.min(1, curTan / baseTan) : 1;
+    let sens = 0.0042 * this.settings.sensitivity * zoomRatio;
+    if (!this.alive && this.spectatorFreeCam) {
+      this.spectatorYaw -= dx * sens;
+      const ySign = this.settings.invertY ? 1 : -1;
+      this.spectatorPitch = THREE.MathUtils.clamp(this.spectatorPitch + dy * sens * ySign, -Math.PI / 2 + 0.06, Math.PI / 2 - 0.06);
+      return;
+    }
+    if (this.isAimAssistActive()) {
+      const target = this.findAimAssistTarget();
+      if (target) {
+        sens *= this.computeAimFriction(target, dx, dy);
+      }
+    }
+    this.yaw -= dx * sens;
+    const ySign = this.settings.invertY ? 1 : -1;
+    this.pitch = THREE.MathUtils.clamp(this.pitch + dy * sens * ySign, -Math.PI / 2 + 0.06, Math.PI / 2 - 0.06);
+  }
+
+  public setVirtualFire(down: boolean) {
+    this.lastTouchInputAt = performance.now();
+    this.touchFireHeld = down;
+    if (down) this.triggerPrimaryAction();
+  }
+
+  public setVirtualAds(down: boolean) {
+    this.lastTouchInputAt = performance.now();
+    this.touchAdsHeld = down;
+  }
+
+  public triggerVirtualJump() {
+    if (!this.alive || !this.grounded) return;
+    if (this.phase !== 'playing' && this.phase !== 'sudden-death') return;
+    this.playerVel.y = this.sliding ? 9.5 : 8.4;
+    this.grounded = false;
+    if (this.sliding) {
+      const curSpd = Math.hypot(this.playerVel.x, this.playerVel.z);
+      const launchSpd = Math.min(35, Math.max(19.5, curSpd * 1.1));
+      const dLen = curSpd > 0.2 ? curSpd : 1;
+      const dx = curSpd > 0.2 ? this.playerVel.x / dLen : this.slideDir.x;
+      const dz = curSpd > 0.2 ? this.playerVel.z / dLen : this.slideDir.z;
+      this.playerVel.x = dx * launchSpd;
+      this.playerVel.z = dz * launchSpd;
+      this.sliding = false;
+      this.virtualSlide = false;
+    }
+    soundEngine.playJump();
+  }
+
+  public triggerVirtualCrouchSlide() {
+    if (!this.alive || !this.grounded || this.sliding || this.slideCooldown > 0) return;
+    const sinY = Math.sin(this.yaw);
+    const cosY = Math.cos(this.yaw);
+    const curSpd = Math.hypot(this.playerVel.x, this.playerVel.z);
+    const startSpd = Math.min(30, Math.max(18.2, curSpd * 1.15));
+    this.sliding = true;
+    this.virtualSlide = true;
+    this.slideTimer = 0.68;
+    this.slideCooldown = 0.62;
+    this.slideDir.set(-sinY, 0, -cosY);
+    this.playerVel.x = -sinY * startSpd;
+    this.playerVel.z = -cosY * startSpd;
+    soundEngine.playSlide();
+  }
+
+  public triggerVirtualReload() {
+    this.startReload();
+  }
+
+  public triggerVirtualQuickMelee() {
+    if (this.activeSlot !== 'melee' && this.matchMode !== 'gun-game') {
+      this.quickMeleePrevSlot = this.activeSlot;
+      this.equipSlot('melee', true);
+      this.quickMeleeReturnTimer = 0.42;
+    }
+    this.triggerPrimaryAction();
+  }
+
+  public triggerVirtualUtility() {
+    if (this.matchMode === 'gun-game') return;
+    this.equipSlot('utility', true);
+    this.triggerPrimaryAction();
+  }
+
+  public triggerVirtualInteract() {
+    if (this.engineMode === 'hub' && this.hubPrompt) {
+      if (this.hubPrompt.action === 'range-rack') {
+        this.cycleHubTestWeapon(1);
+      } else {
+        this.exitPointerLock();
+        this.onHubAction?.(this.hubPrompt.action);
+      }
+    }
+  }
+
+  public equipSlotIndex(idx: number) {
+    const order: WeaponSlot[] = ['primary', 'secondary', 'melee', 'utility'];
+    const slot = order[idx];
+    if (slot) this.equipSlot(slot);
   }
 
   private clearPointerLockRetry() {
@@ -710,6 +1142,11 @@ export class BlockfrontEngine {
           this.hitmarkerAt = performance.now();
           this.hitmarkerHeadshot = msg.headshot;
           soundEngine.playHitmarker(msg.headshot);
+          this.recordWeaponMetric(this.getActiveWeapon().id, {
+            damage: msg.damage,
+            kills: msg.fatal ? 1 : 0,
+            headshots: msg.fatal && msg.headshot ? 1 : 0,
+          });
           if (msg.fatal) {
             this.recordKillStreak();
             this.spawnFinisherEffect(new THREE.Vector3(...msg.hitPoint), this.equippedFinisherId);
@@ -739,8 +1176,15 @@ export class BlockfrontEngine {
         this.grounded = false;
       } else if (msg.type === 'combat:kill') {
         this.killFeed = [...this.killFeed.slice(-4), msg.event];
+        if (
+          msg.event.victimId === this.localPlayerId &&
+          (this.phase === 'playing' || this.phase === 'sudden-death') &&
+          this.replayBuffer.length >= 6
+        ) {
+          this.startKillcam(msg.event.killerId, msg.event.killerName, msg.event.weaponName, msg.event.headshot, false);
+        }
       } else if (msg.type === 'match:reward') {
-        this.practiceResult = {
+        const resultPayload: NonNullable<HudState['practiceResult']> = {
           result: msg.result,
           scoreFor: msg.scoreFor,
           scoreAgainst: msg.scoreAgainst,
@@ -752,10 +1196,21 @@ export class BlockfrontEngine {
           keysEarned: msg.keysEarned,
           mapId: msg.mapId,
           mode: msg.mode,
+          mmrDelta: msg.mmrDelta,
+          newMmr: msg.newMmr,
+          weaponBreakdown: { ...this.weaponBreakdown },
         };
-        this.exitPointerLock();
-        this.onMatchComplete?.(this.practiceResult);
-        this.emitHud();
+        const lastKill = this.killFeed[this.killFeed.length - 1];
+        if (lastKill && this.replayBuffer.length >= 4) {
+          this.pendingMatchResult = resultPayload;
+          this.phase = 'round-end';
+          this.startKillcam(lastKill.killerId, lastKill.killerName, lastKill.weaponName, lastKill.headshot, true);
+        } else {
+          this.practiceResult = resultPayload;
+          this.exitPointerLock();
+          this.onMatchComplete?.(this.practiceResult);
+          this.emitHud();
+        }
       }
     });
   }
@@ -763,20 +1218,32 @@ export class BlockfrontEngine {
   private syncOnlineSnapshot(snap: RoomSnapshot) {
     const prevPhase = this.phase;
     this.lastOnlineSnapshot = snap;
+    this.matchMode = snap.mode;
     if (snap.mapId !== this.arena.id) {
       this.loadArena(snap.mapId);
     }
 
-    this.phase = snap.phase;
+    if (this.killcamActive && this.pendingMatchResult && snap.phase === 'match-end') {
+      this.phase = 'round-end';
+    } else {
+      this.phase = snap.phase;
+    }
     this.roundNumber = snap.roundNumber;
     this.scoreBlue = snap.scoreBlue;
     this.scoreRed = snap.scoreRed;
-    this.roundsToWin = snap.settings.roundsToWin;
+    this.roundsToWin =
+      snap.mode === 'gun-game'
+        ? GUN_GAME_LADDER.length
+        : snap.mode === 'koth'
+        ? snap.settings.scoreLimit || 100
+        : snap.settings.roundsToWin;
     this.timeRemainingSec = snap.timeRemainingSec;
     this.suddenDeathRadius = snap.suddenDeathRadius;
     this.winnerTeam = snap.winnerTeam;
     this.roundReason = snap.roundReason;
     this.killFeed = snap.killFeed;
+    this.kothHill = snap.kothHill ?? null;
+    this.updateKothVisual(this.kothHill);
 
     const me = snap.players.find((p) => p.id === this.localPlayerId);
     if (me) {
@@ -787,11 +1254,23 @@ export class BlockfrontEngine {
       this.localHeadshots = me.headshots;
       this.localDamage = me.damage;
 
+      if (snap.mode === 'gun-game') {
+        this.gunGameTier = me.gunTier ?? 0;
+        if (me.weaponId !== this.gunGameOverrideId) {
+          this.applyGunGameTierWeapon(me.weaponId);
+        }
+      } else {
+        this.gunGameOverrideId = null;
+      }
+
       const justRespawned = !this.alive && me.alive;
       this.alive = me.alive;
 
       // Snap to spawn on countdown or respawn
       if ((prevPhase !== 'countdown' && snap.phase === 'countdown') || justRespawned) {
+        this.killcamActive = false;
+        this.spectatorTargetId = null;
+        this.spectatorFreeCam = false;
         this.playerPos.set(me.x, me.y, me.z);
         this.playerVel.set(0, 0, 0);
         this.yaw = me.yaw;
@@ -800,6 +1279,9 @@ export class BlockfrontEngine {
         this.adsToggle = false;
         this.scopeZoomIndex = 0;
         this.resetRoundAmmo();
+        if (snap.mode === 'gun-game' && this.gunGameOverrideId) {
+          this.applyGunGameTierWeapon(this.gunGameOverrideId);
+        }
       }
     }
 
@@ -828,7 +1310,9 @@ export class BlockfrontEngine {
           this.swapRigWeapon(entry.rig, p.weaponId);
         }
       }
-      entry.rig.root.visible = p.alive;
+      if (!this.killcamActive) {
+        entry.rig.root.visible = p.alive;
+      }
     }
     for (const [id, entry] of this.remoteRigs.entries()) {
       if (!seenIds.has(id)) {
@@ -974,8 +1458,8 @@ export class BlockfrontEngine {
 
   private spawnPracticeActors() {
     this.clearMatchEntities();
-    // Place local player
-    const sp = this.arena.spawnsBlue[0];
+    const isGunGame = this.practiceVariant === 'gun-game';
+    const sp = isGunGame ? (this.arena.spawnsFfa[0] ?? this.arena.spawnsBlue[0]) : this.arena.spawnsBlue[0];
     this.playerPos.set(sp.x, sp.y, sp.z);
     this.playerVel.set(0, 0, 0);
     this.yaw = sp.yaw;
@@ -986,8 +1470,48 @@ export class BlockfrontEngine {
     this.crouching = false;
     this.sliding = false;
 
-    const enemyNames = this.practiceTeamSize === 2 ? ['Bot-Vex', 'Bot-Koda'] : ['Bot-Vex'];
-    const allyNames = this.practiceTeamSize === 2 ? ['Ally-Nox'] : [];
+    if (isGunGame) {
+      const ffaNames = ['Bot-Vex', 'Bot-Koda', 'Bot-Nox'];
+      ffaNames.forEach((name, idx) => {
+        const fsp = this.arena.spawnsFfa[(idx + 1) % this.arena.spawnsFfa.length] ?? this.arena.spawnsRed[idx % this.arena.spawnsRed.length];
+        const wId = GUN_GAME_LADDER[0];
+        const rig = buildCharacterRig('ffa', getWeaponById(wId), this.matLib);
+        rig.root.position.set(fsp.x, fsp.y, fsp.z);
+        this.actorsGroup.add(rig.root);
+        this.bots.push({
+          id: `bot-${idx}`,
+          callsign: name,
+          team: 'ffa',
+          pos: new THREE.Vector3(fsp.x, fsp.y, fsp.z),
+          vel: new THREE.Vector3(),
+          yaw: fsp.yaw,
+          pitch: 0,
+          hp: MAX_PLAYER_HP,
+          maxHp: MAX_PLAYER_HP,
+          alive: true,
+          crouching: false,
+          grounded: true,
+          weaponId: wId,
+          skinId: 'standard-slate',
+          kills: 0,
+          deaths: 0,
+          damage: 0,
+          headshots: 0,
+          gunTier: 0,
+          strafeDir: idx % 2 === 0 ? 1 : -1,
+          strafeTimer: 1.0,
+          fireTimer: 0.9,
+          walkPhase: 0,
+          hitFlashAt: 0,
+          rig,
+        });
+      });
+      return;
+    }
+
+    const use2v2 = this.practiceTeamSize === 2 || this.practiceVariant === 'koth';
+    const enemyNames = use2v2 ? ['Bot-Vex', 'Bot-Koda'] : ['Bot-Vex'];
+    const allyNames = use2v2 ? ['Ally-Nox'] : [];
     const enemyWeapons = ['vanguard-ar4', 'kestrel-smg9', 'pulse-3'];
 
     allyNames.forEach((name, idx) => {
@@ -1015,6 +1539,7 @@ export class BlockfrontEngine {
         deaths: 0,
         damage: 0,
         headshots: 0,
+        gunTier: 0,
         strafeDir: 1,
         strafeTimer: 1.4,
         fireTimer: 0.7,
@@ -1049,6 +1574,7 @@ export class BlockfrontEngine {
         deaths: 0,
         damage: 0,
         headshots: 0,
+        gunTier: 0,
         strafeDir: idx % 2 === 0 ? 1 : -1,
         strafeTimer: 1.1,
         fireTimer: 0.8,
@@ -1072,6 +1598,12 @@ export class BlockfrontEngine {
     this.ads = false;
     this.adsToggle = false;
     this.scopeZoomIndex = 0;
+    this.killcamActive = false;
+    this.removeKillcamLocalRig();
+    this.spectatorTargetId = null;
+    this.spectatorFreeCam = false;
+    this.replayBuffer = [];
+    this.replayShots = [];
     this.resetRoundAmmo();
     this.localProjectiles = [];
     for (const m of this.projectileMeshes.values()) {
@@ -1119,10 +1651,14 @@ export class BlockfrontEngine {
     if (this.engineMode === 'hub' && this.hubTestWeaponId) {
       return getWeaponById(this.hubTestWeaponId);
     }
+    if (this.matchMode === 'gun-game' && this.gunGameOverrideId) {
+      return getWeaponById(this.gunGameOverrideId);
+    }
     return getWeaponById(this.loadout[this.activeSlot]);
   }
 
   public equipSlot(slot: WeaponSlot, instant = false) {
+    if (this.matchMode === 'gun-game' && !instant) return;
     if (slot !== this.activeSlot) {
       this.prevSlot = this.activeSlot;
     }
@@ -1334,7 +1870,7 @@ export class BlockfrontEngine {
         let bestHead = false;
 
         for (const bot of this.bots) {
-          if (!bot.alive || bot.team === this.localTeam) continue;
+          if (!bot.alive || !this.isOpposingTeam(this.localTeam, this.localPlayerId, bot.team, bot.id)) continue;
           const hit = raycastPlayerHitbox(
             origin[0], origin[1], origin[2], ndx, ndy, ndz,
             bot.pos.x, bot.pos.y, bot.pos.z, bot.crouching, bestDist
@@ -1444,7 +1980,7 @@ export class BlockfrontEngine {
     } else if (this.engineMode === 'practice') {
       const mRange = (w.meleeRange ?? 3.2) + 0.6;
       for (const bot of this.bots) {
-        if (!bot.alive || bot.team === this.localTeam) continue;
+        if (!bot.alive || !this.isOpposingTeam(this.localTeam, this.localPlayerId, bot.team, bot.id)) continue;
         const tx = bot.pos.x - this.playerPos.x;
         const tz = bot.pos.z - this.playerPos.z;
         const d = Math.hypot(tx, tz);
@@ -1545,9 +2081,89 @@ export class BlockfrontEngine {
     }
   }
 
+  private removeKillcamLocalRig() {
+    if (this.killcamLocalRig) {
+      this.actorsGroup.remove(this.killcamLocalRig.root);
+      this.killcamLocalRig = null;
+    }
+  }
+
+  private finishKillcam() {
+    this.killcamActive = false;
+    this.removeKillcamLocalRig();
+    for (const bot of this.bots) {
+      bot.rig.root.visible = bot.alive;
+      bot.rig.root.position.copy(bot.pos);
+      bot.rig.root.rotation.y = bot.yaw;
+      bot.rig.body.position.y = bot.crouching ? -0.45 : 0;
+      if (bot.rig.currentWeaponId !== bot.weaponId) {
+        this.swapRigWeapon(bot.rig, bot.weaponId);
+      }
+    }
+    for (const entry of this.remoteRigs.values()) {
+      entry.rig.root.visible = entry.state.alive;
+      entry.rig.root.position.set(entry.state.x, entry.state.y, entry.state.z);
+      entry.rig.root.rotation.y = entry.state.yaw;
+      entry.rig.body.position.y = entry.state.crouching ? -0.45 : 0;
+      if (entry.rig.currentWeaponId !== entry.state.weaponId) {
+        this.swapRigWeapon(entry.rig, entry.state.weaponId);
+      }
+    }
+    this.camera.fov = this.settings.fov;
+    this.camera.updateProjectionMatrix();
+    if (this.pendingMatchResult) {
+      this.practiceResult = this.pendingMatchResult;
+      this.pendingMatchResult = null;
+      this.phase = 'match-end';
+      this.exitPointerLock();
+      this.onMatchComplete?.(this.practiceResult);
+    }
+    this.emitHud();
+  }
+
+  private startKillcam(killerId: string, killerName: string, weaponName: string, headshot: boolean, isFinalKill: boolean) {
+    if (this.replayBuffer.length < 3) return;
+    // Capture current moment if it hasn't been sampled yet so final lethal action isn't truncated
+    const nowMs = performance.now();
+    const lastBuffered = this.replayBuffer[this.replayBuffer.length - 1];
+    if (!lastBuffered || nowMs - lastBuffered.t > 12) {
+      this.recordReplayFrame(nowMs);
+    }
+    const cutoff = nowMs - 3200;
+    const recent = this.replayBuffer.filter((f) => f.t >= cutoff);
+    this.killcamFrames = recent.length >= 3 ? recent : this.replayBuffer.slice(-60);
+    if (this.killcamFrames.length < 2) return;
+
+    this.killcamActive = true;
+    this.killcamIsFinal = isFinalKill;
+    this.killcamKillerId = killerId;
+    this.killcamKillerName = killerName;
+    this.killcamWeaponName = weaponName;
+    this.killcamHeadshot = headshot;
+    this.killcamPlayTimeMs = this.killcamFrames[0].t;
+    this.ads = false;
+    this.adsToggle = false;
+    this.mouseDownLeft = false;
+    this.touchFireHeld = false;
+    this.blindUntil = 0;
+    this.camera.fov = this.settings.fov;
+    this.camera.updateProjectionMatrix();
+    this.viewmodelGroup.visible = false;
+
+    // Build a temporary 3rd-person rig for the local player so enemy killcams show your operator instead of empty air
+    this.removeKillcamLocalRig();
+    if (killerId !== this.localPlayerId) {
+      this.killcamLocalRig = buildCharacterRig(this.localTeam, this.getActiveWeapon(), this.matLib);
+      this.killcamLocalWalkPhase = 0;
+      this.actorsGroup.add(this.killcamLocalRig.root);
+    }
+    this.emitHud();
+  }
+
   private damagePracticeBot(bot: LocalBot, dmg: number, headshot: boolean, weaponName: string, hitPt: THREE.Vector3) {
     if (!bot.alive || (this.phase !== 'playing' && this.phase !== 'sudden-death')) return;
     const actual = Math.min(bot.hp, Math.max(1, Math.round(dmg)));
+    const activeW = this.getActiveWeapon();
     bot.hp -= actual;
     bot.hitFlashAt = performance.now();
     this.localDamage += actual;
@@ -1560,12 +2176,15 @@ export class BlockfrontEngine {
     this.spawnImpactSpark(hitPt, headshot ? 0xf59e0b : 0xef4444);
 
     if (bot.hp <= 0) {
+      this.recordReplayFrame(performance.now() - 8);
       bot.hp = 0;
       bot.alive = false;
       bot.deaths += 1;
       bot.rig.root.visible = false;
+      this.recordReplayFrame(performance.now());
       this.localKills += 1;
       if (headshot) this.localHeadshots += 1;
+      this.recordWeaponMetric(activeW.id, { kills: 1, headshots: headshot ? 1 : 0, damage: actual });
       this.recordKillStreak();
       this.spawnFinisherEffect(hitPt, this.equippedFinisherId);
       soundEngine.playElimination();
@@ -1584,7 +2203,35 @@ export class BlockfrontEngine {
           timestamp: Date.now(),
         },
       ];
-      this.checkPracticeRoundEnd();
+
+      if (this.practiceVariant === 'gun-game') {
+        if (activeW.slot === 'melee') {
+          bot.gunTier = Math.max(0, bot.gunTier - 1);
+          const demotedId = GUN_GAME_LADDER[bot.gunTier];
+          bot.weaponId = demotedId;
+          this.swapRigWeapon(bot.rig, demotedId);
+        }
+        this.gunGameTier += 1;
+        this.scoreBlue = this.gunGameTier;
+        if (this.gunGameTier >= GUN_GAME_LADDER.length) {
+          this.finishPracticeMatch('win', 'Completed the Gun Game weapon ladder', this.localPlayerId, this.localCallsign, weaponName, headshot);
+          return;
+        }
+        this.applyGunGameTierWeapon(GUN_GAME_LADDER[this.gunGameTier]);
+        this.botRespawnMap.set(bot.id, performance.now() + 2200);
+        this.emitHud();
+        return;
+      }
+
+      if (this.practiceVariant === 'koth') {
+        this.botRespawnMap.set(bot.id, performance.now() + 2600);
+        this.emitHud();
+        return;
+      }
+
+      this.checkPracticeRoundEnd(this.localPlayerId, this.localCallsign, weaponName, headshot);
+    } else {
+      this.recordWeaponMetric(activeW.id, { damage: actual });
     }
   }
 
@@ -1599,8 +2246,10 @@ export class BlockfrontEngine {
     soundEngine.playHurt();
 
     if (this.hp <= 0) {
+      this.recordReplayFrame(performance.now() - 8);
       this.hp = 0;
       this.alive = false;
+      this.recordReplayFrame(performance.now());
       this.killStreak = 0;
       this.localDeaths += 1;
       if (attacker) {
@@ -1621,7 +2270,47 @@ export class BlockfrontEngine {
           },
         ];
       }
-      this.checkPracticeRoundEnd();
+
+      if (this.practiceVariant === 'gun-game') {
+        if (attacker) {
+          if (attacker.gunTier === GUN_GAME_LADDER.length - 1) {
+            this.gunGameTier = Math.max(0, this.gunGameTier - 1);
+            this.applyGunGameTierWeapon(GUN_GAME_LADDER[this.gunGameTier]);
+          }
+          attacker.gunTier += 1;
+          this.scoreRed = Math.max(this.scoreRed, attacker.gunTier);
+          if (attacker.gunTier >= GUN_GAME_LADDER.length) {
+            this.finishPracticeMatch('loss', `${attacker.callsign} completed the Gun Game ladder`, attacker.id, attacker.callsign, weaponName, headshot);
+            return;
+          }
+          const nextId = GUN_GAME_LADDER[attacker.gunTier];
+          attacker.weaponId = nextId;
+          this.swapRigWeapon(attacker.rig, nextId);
+        }
+        this.playerRespawnAt = performance.now() + 2500;
+        if (attacker && this.replayBuffer.length >= 6) {
+          this.startKillcam(attacker.id, attacker.callsign, weaponName, headshot, false);
+        }
+        this.emitHud();
+        return;
+      }
+
+      if (this.practiceVariant === 'koth') {
+        this.playerRespawnAt = performance.now() + 2600;
+        if (attacker && this.replayBuffer.length >= 6) {
+          this.startKillcam(attacker.id, attacker.callsign, weaponName, headshot, false);
+        }
+        this.emitHud();
+        return;
+      }
+
+      if (attacker && this.replayBuffer.length >= 4) {
+        const blueAlive = this.bots.filter((b) => b.team === 'blue' && b.alive).length;
+        if (blueAlive > 0) {
+          this.startKillcam(attacker.id, attacker.callsign, weaponName, headshot, false);
+        }
+      }
+      this.checkPracticeRoundEnd(attacker?.id, attacker?.callsign, weaponName, headshot);
     }
   }
 
@@ -1685,18 +2374,76 @@ export class BlockfrontEngine {
     }
   }
 
-  private checkPracticeRoundEnd() {
+  private checkPracticeRoundEnd(finalKillerId?: string, finalKillerName?: string, finalWeaponName?: string, finalHeadshot?: boolean) {
     if (this.phase !== 'playing' && this.phase !== 'sudden-death') return;
     const blueAlive = (this.alive ? 1 : 0) + this.bots.filter((b) => b.team === 'blue' && b.alive).length;
     const redAlive = this.bots.filter((b) => b.team === 'red' && b.alive).length;
     if (redAlive === 0) {
-      this.endPracticeRound('blue', 'All enemies eliminated');
+      this.endPracticeRound('blue', 'All enemies eliminated', finalKillerId, finalKillerName, finalWeaponName, finalHeadshot);
     } else if (blueAlive === 0) {
-      this.endPracticeRound('red', 'Your team was eliminated');
+      this.endPracticeRound('red', 'Your team was eliminated', finalKillerId, finalKillerName, finalWeaponName, finalHeadshot);
     }
   }
 
-  private endPracticeRound(winner: TeamId | 'draw', reason: string) {
+  private finishPracticeMatch(
+    result: 'win' | 'loss' | 'draw',
+    reason: string,
+    finalKillerId?: string,
+    finalKillerName?: string,
+    finalWeaponName?: string,
+    finalHeadshot?: boolean
+  ) {
+    this.winnerTeam = result === 'win' ? 'blue' : result === 'loss' ? 'red' : 'draw';
+    this.roundReason = reason;
+    const { xpEarned, keysEarned } = calculateMatchRewards(
+      this.matchMode,
+      result,
+      this.localKills,
+      this.localHeadshots,
+      this.localDamage
+    );
+    const payload: NonNullable<HudState['practiceResult']> = {
+      result,
+      scoreFor: this.scoreBlue,
+      scoreAgainst: this.scoreRed,
+      eliminations: this.localKills,
+      deaths: this.localDeaths,
+      headshots: this.localHeadshots,
+      damage: this.localDamage,
+      xpEarned,
+      keysEarned,
+      mapId: this.arena.id,
+      mode: this.matchMode,
+      weaponBreakdown: { ...this.weaponBreakdown },
+    };
+
+    if (finalKillerId && this.replayBuffer.length >= 10) {
+      this.phase = 'round-end';
+      this.pendingMatchResult = payload;
+      this.startKillcam(
+        finalKillerId,
+        finalKillerName ?? this.localCallsign,
+        finalWeaponName ?? this.getActiveWeapon().name,
+        Boolean(finalHeadshot),
+        true
+      );
+    } else {
+      this.phase = 'match-end';
+      this.practiceResult = payload;
+      this.exitPointerLock();
+      this.onMatchComplete?.(this.practiceResult);
+      this.emitHud();
+    }
+  }
+
+  private endPracticeRound(
+    winner: TeamId | 'draw',
+    reason: string,
+    finalKillerId?: string,
+    finalKillerName?: string,
+    finalWeaponName?: string,
+    finalHeadshot?: boolean
+  ) {
     if (winner === 'blue') this.scoreBlue += 1;
     if (winner === 'red') this.scoreRed += 1;
     this.winnerTeam = winner;
@@ -1706,29 +2453,35 @@ export class BlockfrontEngine {
     soundEngine.playRoundEnd(winner === 'blue');
 
     if (this.scoreBlue >= this.roundsToWin || this.scoreRed >= this.roundsToWin) {
-      this.phase = 'match-end';
       const result: 'win' | 'loss' | 'draw' = this.scoreBlue > this.scoreRed ? 'win' : this.scoreRed > this.scoreBlue ? 'loss' : 'draw';
-      const { xpEarned, keysEarned } = calculateMatchRewards('practice', result, this.localKills, this.localHeadshots, this.localDamage);
-      this.practiceResult = {
-        result,
-        scoreFor: this.scoreBlue,
-        scoreAgainst: this.scoreRed,
-        eliminations: this.localKills,
-        deaths: this.localDeaths,
-        headshots: this.localHeadshots,
-        damage: this.localDamage,
-        xpEarned,
-        keysEarned,
-        mapId: this.arena.id,
-        mode: 'practice',
-      };
-      this.exitPointerLock();
-      this.onMatchComplete?.(this.practiceResult);
+      this.finishPracticeMatch(result, reason, finalKillerId, finalKillerName, finalWeaponName, finalHeadshot);
+      return;
+    }
+    if (winner === 'red' && finalKillerId && finalKillerId !== this.localPlayerId && this.replayBuffer.length >= 4) {
+      this.phaseTimer = 2.0;
+      this.startKillcam(finalKillerId, finalKillerName ?? 'Bot', finalWeaponName ?? 'Weapon', Boolean(finalHeadshot), false);
+      return;
     }
     this.emitHud();
   }
 
-  private spawnTracer(start: THREE.Vector3, end: THREE.Vector3, colorHex: number) {
+  private spawnTracer(start: THREE.Vector3, end: THREE.Vector3, colorHex: number, recordInReplay = true) {
+    if (recordInReplay && !this.killcamActive && (this.engineMode === 'practice' || this.engineMode === 'online')) {
+      const nowMs = performance.now();
+      this.replayShots.push({
+        t: nowMs,
+        sx: start.x,
+        sy: start.y,
+        sz: start.z,
+        ex: end.x,
+        ey: end.y,
+        ez: end.z,
+        color: colorHex,
+      });
+      if (this.replayShots.length > 48) {
+        this.replayShots.shift();
+      }
+    }
     const geo = new THREE.BufferGeometry().setFromPoints([start.clone(), end.clone()]);
     const mat = new THREE.LineBasicMaterial({ color: colorHex, transparent: true, opacity: 0.9 });
     const line = new THREE.Line(geo, mat);
@@ -1793,12 +2546,12 @@ export class BlockfrontEngine {
     for (const bot of this.bots) {
       if (!bot.alive) continue;
 
-      // Pick nearest opposing target
+      // Pick nearest opposing target (or KOTH hill objective)
       let targetPos: THREE.Vector3 | null = null;
       let targetCrouch = false;
       let bestDist = Infinity;
 
-      if (bot.team !== this.localTeam && this.alive) {
+      if (this.isOpposingTeam(bot.team, bot.id, this.localTeam, this.localPlayerId) && this.alive) {
         const d = bot.pos.distanceTo(this.playerPos);
         if (d < bestDist) {
           bestDist = d;
@@ -1807,7 +2560,7 @@ export class BlockfrontEngine {
         }
       }
       for (const other of this.bots) {
-        if (!other.alive || other.team === bot.team) continue;
+        if (!other.alive || !this.isOpposingTeam(bot.team, bot.id, other.team, other.id)) continue;
         const d = bot.pos.distanceTo(other.pos);
         if (d < bestDist) {
           bestDist = d;
@@ -1815,12 +2568,38 @@ export class BlockfrontEngine {
           targetCrouch = other.crouching;
         }
       }
+
+      if (!targetPos && this.kothHill) {
+        _vec3C.set(this.kothHill.x, this.kothHill.y, this.kothHill.z);
+        targetPos = _vec3C;
+        bestDist = bot.pos.distanceTo(_vec3C);
+      }
       if (!targetPos) continue;
+
+      let moveGoal = targetPos;
+      if (this.kothHill) {
+        const hDist = Math.hypot(bot.pos.x - this.kothHill.x, bot.pos.z - this.kothHill.z);
+        const hasCombatLos = hasLineOfSight(
+          this.arena,
+          bot.pos.x, bot.pos.y + PLAYER_EYE_HEIGHT, bot.pos.z,
+          targetPos.x, targetPos.y + 1.25, targetPos.z
+        );
+        if (!hasCombatLos && hDist > this.kothHill.radius * 0.7) {
+          _vec3C.set(this.kothHill.x, this.kothHill.y, this.kothHill.z);
+          moveGoal = _vec3C;
+        }
+      }
+
+      const mdx = moveGoal.x - bot.pos.x;
+      const mdz = moveGoal.z - bot.pos.z;
+      const mDist = Math.hypot(mdx, mdz) || 1;
 
       const dx = targetPos.x - bot.pos.x;
       const dz = targetPos.z - bot.pos.z;
       const dist = Math.hypot(dx, dz) || 1;
       bot.yaw = Math.atan2(-dx, -dz);
+      const aimDy = (targetPos.y + (targetCrouch ? 0.95 : 1.3)) - (bot.pos.y + PLAYER_EYE_HEIGHT);
+      bot.pitch = THREE.MathUtils.clamp(Math.atan2(aimDy, dist), -1.1, 1.1);
 
       const hasLos = hasLineOfSight(
         this.arena,
@@ -1840,8 +2619,8 @@ export class BlockfrontEngine {
 
       const forwardFactor = !hasLos ? 1.0 : dist > 14 ? 0.65 : dist < 5.5 ? -0.45 : 0.05;
       const strafeFactor = bot.strafeDir * (hasLos ? 0.85 : 0.55);
-      const nx = (dx / dist) * forwardFactor + (-dz / dist) * strafeFactor;
-      const nz = (dz / dist) * forwardFactor + (dx / dist) * strafeFactor;
+      const nx = (mdx / mDist) * forwardFactor + (-mdz / mDist) * strafeFactor;
+      const nz = (mdz / mDist) * forwardFactor + (mdx / mDist) * strafeFactor;
       const nl = Math.hypot(nx, nz) || 1;
       bot.vel.x = (nx / nl) * speed;
       bot.vel.z = (nz / nl) * speed;
@@ -1882,9 +2661,9 @@ export class BlockfrontEngine {
         soundEngine.playShot(w.category, true);
         const startPt = new THREE.Vector3(bot.pos.x, oy - 0.15, bot.pos.z);
 
-        // Check hit against local player
+        // Check hit against local player or opposing bots
         const hitPlayer =
-          bot.team !== this.localTeam && this.alive
+          this.isOpposingTeam(bot.team, bot.id, this.localTeam, this.localPlayerId) && this.alive
             ? raycastPlayerHitbox(bot.pos.x, oy, bot.pos.z, ndx, ndy, ndz, this.playerPos.x, this.playerPos.y, this.playerPos.z, this.crouching, dist + 2)
             : null;
         if (hitPlayer) {
@@ -1892,8 +2671,65 @@ export class BlockfrontEngine {
           this.spawnTracer(startPt, endPt, 0xef4444);
           this.damageLocalPracticePlayer(computeWeaponDamage(w, hitPlayer.dist, hitPlayer.headshot) * dmgScale, bot.pos, bot, w.name, hitPlayer.headshot);
         } else {
-          const endPt = new THREE.Vector3(bot.pos.x + ndx * Math.min(dist, 28), oy + ndy * Math.min(dist, 28), bot.pos.z + ndz * Math.min(dist, 28));
-          this.spawnTracer(startPt, endPt, 0xef4444);
+          let hitOtherBot: LocalBot | null = null;
+          let hitOtherDist = dist + 2;
+          let hitOtherHead = false;
+          for (const other of this.bots) {
+            if (!other.alive || !this.isOpposingTeam(bot.team, bot.id, other.team, other.id)) continue;
+            const h = raycastPlayerHitbox(bot.pos.x, oy, bot.pos.z, ndx, ndy, ndz, other.pos.x, other.pos.y, other.pos.z, other.crouching, hitOtherDist);
+            if (h && h.dist < hitOtherDist) {
+              hitOtherDist = h.dist;
+              hitOtherBot = other;
+              hitOtherHead = h.headshot;
+            }
+          }
+          if (hitOtherBot) {
+            const endPt = new THREE.Vector3(bot.pos.x + ndx * hitOtherDist, oy + ndy * hitOtherDist, bot.pos.z + ndz * hitOtherDist);
+            this.spawnTracer(startPt, endPt, 0xf97316);
+            const bdmg = Math.max(1, Math.round(computeWeaponDamage(w, hitOtherDist, hitOtherHead) * dmgScale));
+            hitOtherBot.hp -= bdmg;
+            hitOtherBot.hitFlashAt = performance.now();
+            if (hitOtherBot.hp <= 0) {
+              hitOtherBot.hp = 0;
+              hitOtherBot.alive = false;
+              hitOtherBot.deaths += 1;
+              hitOtherBot.rig.root.visible = false;
+              bot.kills += 1;
+              this.killFeed = [
+                ...this.killFeed.slice(-4),
+                {
+                  id: `${Date.now()}-${Math.random()}`,
+                  killerId: bot.id,
+                  killerName: bot.callsign,
+                  killerTeam: bot.team,
+                  victimId: hitOtherBot.id,
+                  victimName: hitOtherBot.callsign,
+                  victimTeam: hitOtherBot.team,
+                  weaponName: w.name,
+                  headshot: hitOtherHead,
+                  timestamp: Date.now(),
+                },
+              ];
+              if (this.practiceVariant === 'gun-game') {
+                bot.gunTier += 1;
+                this.scoreRed = Math.max(this.scoreRed, bot.gunTier);
+                if (bot.gunTier >= GUN_GAME_LADDER.length) {
+                  this.finishPracticeMatch('loss', `${bot.callsign} completed the Gun Game ladder`, bot.id, bot.callsign, w.name, hitOtherHead);
+                  return;
+                }
+                bot.weaponId = GUN_GAME_LADDER[bot.gunTier];
+                this.swapRigWeapon(bot.rig, bot.weaponId);
+                this.botRespawnMap.set(hitOtherBot.id, performance.now() + 2200);
+              } else if (this.practiceVariant === 'koth') {
+                this.botRespawnMap.set(hitOtherBot.id, performance.now() + 2600);
+              } else {
+                this.checkPracticeRoundEnd(bot.id, bot.callsign, w.name, hitOtherHead);
+              }
+            }
+          } else {
+            const endPt = new THREE.Vector3(bot.pos.x + ndx * Math.min(dist, 28), oy + ndy * Math.min(dist, 28), bot.pos.z + ndz * Math.min(dist, 28));
+            this.spawnTracer(startPt, endPt, 0xef4444);
+          }
         }
       }
     }
@@ -1945,7 +2781,7 @@ export class BlockfrontEngine {
 
         // Damage enemy bots (skip 0-damage freeze-ray)
         for (const bot of this.bots) {
-          if (!bot.alive || bot.team === this.localTeam) continue;
+          if (!bot.alive || !this.isOpposingTeam(this.localTeam, this.localPlayerId, bot.team, bot.id)) continue;
           const d = Math.hypot(bot.pos.x - p.x, bot.pos.y + 0.9 - p.y, bot.pos.z - p.z);
           if (d <= radius) {
             const falloff = 1 - d / radius;
@@ -1962,6 +2798,42 @@ export class BlockfrontEngine {
   }
 
   private updateMovement(dt: number) {
+    if (this.killcamActive) {
+      this.viewmodelGroup.visible = false;
+      return;
+    }
+
+    if (!this.alive && (this.phase === 'playing' || this.phase === 'sudden-death')) {
+      this.viewmodelGroup.visible = false;
+      if (this.spectatorFreeCam) {
+        const fIn = (this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0) + this.touchMoveY;
+        const sIn = (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0) + this.touchMoveX;
+        const uIn = (this.keys.has('Space') ? 1 : 0) - (this.keys.has('KeyC') ? 1 : 0);
+        const sinY = Math.sin(this.spectatorYaw);
+        const cosY = Math.cos(this.spectatorYaw);
+        const spd = 14 * dt;
+        this.spectatorPos.x += (-sinY * fIn + cosY * sIn) * spd;
+        this.spectatorPos.z += (-cosY * fIn - sinY * sIn) * spd;
+        this.spectatorPos.y = Math.max(1.2, Math.min(28, this.spectatorPos.y + uIn * spd));
+        this.camera.position.copy(this.spectatorPos);
+        this.camera.rotation.set(this.spectatorPitch, this.spectatorYaw, 0);
+      } else {
+        const target = this.getSpectatorTarget();
+        if (target) {
+          this.spectatorTargetId = target.id;
+          const dist = 4.2;
+          const camX = target.x + Math.sin(target.yaw) * dist;
+          const camZ = target.z + Math.cos(target.yaw) * dist;
+          this.camera.position.lerp(_vec3A.set(camX, target.y + 2.4, camZ), Math.min(1, dt * 10));
+          this.camera.lookAt(target.x, target.y + 1.35, target.z);
+        } else {
+          this.camera.position.set(this.playerPos.x, this.playerPos.y + 2.6, this.playerPos.z);
+          this.camera.rotation.set(-0.35, this.yaw, 0);
+        }
+      }
+      return;
+    }
+
     if (!this.alive || this.phase === 'weapon-pick' || this.phase === 'countdown' || this.phase === 'voting' || this.phase === 'match-end' || this.phase === 'round-end') {
       this.playerVel.x *= 0.8;
       this.playerVel.z *= 0.8;
@@ -1970,9 +2842,11 @@ export class BlockfrontEngine {
       return;
     }
 
-    const forwardInput = (this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0);
-    const strafeInput = (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
-    const wantsSprint = (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) && forwardInput > 0 && !this.ads;
+    const kbF = (this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0);
+    const kbS = (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
+    const forwardInput = THREE.MathUtils.clamp(kbF + this.touchMoveY, -1, 1);
+    const strafeInput = THREE.MathUtils.clamp(kbS + this.touchMoveX, -1, 1);
+    const wantsSprint = ((this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) || this.touchSprint) && forwardInput > 0.2 && !this.ads;
     const wantsCrouch = this.keys.has('KeyC') || this.keys.has('ControlLeft');
 
     this.slideCooldown = Math.max(0, this.slideCooldown - dt);
@@ -1986,26 +2860,42 @@ export class BlockfrontEngine {
     const normX = wishLen > 0 ? wishX / wishLen : 0;
     const normZ = wishLen > 0 ? wishZ / wishLen : 0;
 
-    // Trigger slide when pressing crouch while sprinting on ground
-    if (wantsCrouch && wantsSprint && this.grounded && !this.sliding && this.slideCooldown <= 0 && wishLen > 0.1) {
+    // Trigger slide when pressing crouch while sprinting or moving quickly on ground
+    const curHorizPre = Math.hypot(this.playerVel.x, this.playerVel.z);
+    if (
+      wantsCrouch &&
+      (wantsSprint || curHorizPre >= 7.8) &&
+      this.grounded &&
+      !this.sliding &&
+      this.slideCooldown <= 0 &&
+      wishLen > 0.1
+    ) {
+      const startSpd = Math.min(30, Math.max(18.2, curHorizPre * 1.15));
       this.sliding = true;
-      this.slideTimer = 0.56;
-      this.slideCooldown = 0.72;
+      this.virtualSlide = false;
+      this.slideTimer = 0.68;
+      this.slideCooldown = 0.62;
       this.slideDir.set(normX, 0, normZ);
-      this.playerVel.x = normX * 14.2;
-      this.playerVel.z = normZ * 14.2;
+      this.playerVel.x = normX * startSpd;
+      this.playerVel.z = normZ * startSpd;
       soundEngine.playSlide();
     }
 
     if (this.sliding) {
       this.slideTimer -= dt;
       this.crouching = true;
-      this.playerVel.x *= Math.pow(0.28, dt);
-      this.playerVel.z *= Math.pow(0.28, dt);
-      if (this.slideTimer <= 0 || !wantsCrouch) {
+      // Gentle steering & low flat-ground friction so slides glide fast
+      this.playerVel.x = this.playerVel.x * Math.pow(0.54, dt) + normX * 4.5 * dt;
+      this.playerVel.z = this.playerVel.z * Math.pow(0.54, dt) + normZ * 4.5 * dt;
+      if (wantsCrouch) {
+        this.virtualSlide = false;
+      }
+      if (this.slideTimer <= 0 || (!wantsCrouch && !this.virtualSlide)) {
         this.sliding = false;
+        this.virtualSlide = false;
       }
     } else {
+      this.virtualSlide = false;
       this.crouching = wantsCrouch;
       this.sprinting = wantsSprint && !this.crouching;
       const w = this.getActiveWeapon();
@@ -2019,19 +2909,55 @@ export class BlockfrontEngine {
 
     // Jump (including enhanced RIVALS slide-cancel superjump momentum boost!)
     if (this.keys.has('Space') && this.grounded) {
-      this.playerVel.y = this.sliding ? 9.35 : 8.4;
+      this.playerVel.y = this.sliding ? 9.5 : 8.4;
       this.grounded = false;
       if (this.sliding) {
-        this.playerVel.x = this.slideDir.x * 15.6;
-        this.playerVel.z = this.slideDir.z * 15.6;
+        const curSpd = Math.hypot(this.playerVel.x, this.playerVel.z);
+        const launchSpd = Math.min(35, Math.max(19.5, curSpd * 1.1));
+        const dLen = curSpd > 0.2 ? curSpd : 1;
+        const dx = curSpd > 0.2 ? this.playerVel.x / dLen : this.slideDir.x;
+        const dz = curSpd > 0.2 ? this.playerVel.z / dLen : this.slideDir.z;
+        this.playerVel.x = dx * launchSpd;
+        this.playerVel.z = dz * launchSpd;
         this.sliding = false;
+        this.virtualSlide = false;
       }
       soundEngine.playJump();
     }
 
-    // Gravity
+    // Gravity & physics
+    const prevY = this.playerPos.y;
     this.playerVel.y -= 22.5 * dt;
-    const { grounded } = resolvePlayerPhysics(this.arena, this.playerPos, this.playerVel, dt);
+    let { grounded } = resolvePlayerPhysics(this.arena, this.playerPos, this.playerVel, dt);
+
+    // Downstairs / slope slide physics: hug stair steps cleanly & gain massive downhill speed!
+    if (this.sliding && this.playerVel.y <= 1.2) {
+      const floorBelow = getFloorHeightAt(
+        this.arena,
+        this.playerPos.x,
+        this.playerPos.z,
+        this.playerPos.y + 0.14,
+        PLAYER_RADIUS * 0.85
+      );
+      const stepDrop = this.playerPos.y - floorBelow;
+      if (stepDrop > 0.005 && stepDrop <= 0.95) {
+        this.playerPos.y = floorBelow;
+        this.playerVel.y = 0;
+        grounded = true;
+      }
+      const descended = prevY - this.playerPos.y;
+      if (descended > 0.005) {
+        const curSpd = Math.hypot(this.playerVel.x, this.playerVel.z);
+        const boostSpd = Math.min(34, Math.max(curSpd, 16) + descended * 24);
+        const dx = curSpd > 0.2 ? this.playerVel.x / curSpd : this.slideDir.x;
+        const dz = curSpd > 0.2 ? this.playerVel.z / curSpd : this.slideDir.z;
+        this.playerVel.x = dx * boostSpd;
+        this.playerVel.z = dz * boostSpd;
+        this.slideDir.set(dx, 0, dz);
+        this.slideTimer = Math.min(1.15, this.slideTimer + descended * 0.65);
+      }
+    }
+
     this.grounded = grounded;
 
     // Footstep cadence
@@ -2058,6 +2984,9 @@ export class BlockfrontEngine {
     const w = this.getActiveWeapon();
     const isScopedNow = this.ads && Boolean(w.isScoped);
 
+    // Subtle touchpad/trackpad aim-assist rotational tracking
+    this.applyAimAssist(dt, Math.hypot(forwardInput, strafeInput));
+
     // Subtle breathing micro-sway only at sniper scope zoom (steadier when crouched)
     let swayPitch = 0;
     let swayYaw = 0;
@@ -2076,10 +3005,11 @@ export class BlockfrontEngine {
     );
 
     // Dynamic FOV (sprint/slide surge + crisp multi-stage ADS / scope zoom)
+    const slideFovBoost = this.sliding ? Math.min(16, 9 + Math.max(0, hSpeed - 16) * 0.45) : 0;
     const targetFov = this.ads
       ? this.getTargetAdsFov(w)
       : this.sliding
-      ? this.settings.fov + 9
+      ? this.settings.fov + slideFovBoost
       : this.sprinting
       ? this.settings.fov + 5
       : this.settings.fov;
@@ -2198,13 +3128,29 @@ export class BlockfrontEngine {
         }
       }
 
-      // Automatic fire hold
-      if (this.mouseDownLeft && this.getActiveWeapon().automatic && this.pointerLocked) {
+      // Automatic fire hold & touch auto-fire
+      if ((this.mouseDownLeft && this.pointerLocked || this.touchFireHeld) && this.getActiveWeapon().automatic) {
         this.triggerPrimaryAction();
       }
+      this.autoFireCooldown = Math.max(0, this.autoFireCooldown - dt);
+      if (
+        this.settings.autoFire &&
+        this.alive &&
+        !this.killcamActive &&
+        (this.phase === 'playing' || this.phase === 'sudden-death') &&
+        this.fireCooldown <= 0 &&
+        this.autoFireCooldown <= 0
+      ) {
+        this.autoFireCooldown = 0.055;
+        if (this.hasEnemyUnderCrosshair()) {
+          this.triggerPrimaryAction();
+        }
+      }
+
       const activeW = this.getActiveWeapon();
       const canAim =
         this.alive &&
+        !this.killcamActive &&
         (this.phase === 'playing' || this.phase === 'sudden-death') &&
         activeW.slot !== 'melee' &&
         activeW.slot !== 'utility' &&
@@ -2212,7 +3158,7 @@ export class BlockfrontEngine {
       if (!canAim) {
         this.adsToggle = false;
       }
-      const nextAds = canAim && (this.mouseDownRight || this.adsToggle);
+      const nextAds = canAim && (this.mouseDownRight || this.adsToggle || this.touchAdsHeld);
       const nextScoped = nextAds && Boolean(activeW.isScoped);
       this.ads = nextAds;
       if (
@@ -2226,8 +3172,135 @@ export class BlockfrontEngine {
         this.emitHud();
       }
 
-      // Practice round state machine
-      if (this.engineMode === 'practice') {
+      // Killcam / Final-Kill Replay playback
+      if (this.killcamActive) {
+        const frames = this.killcamFrames;
+        const firstT = frames[0].t;
+        const lastT = frames[frames.length - 1].t;
+        const holdMs = 450;
+        const prevPlayMs = this.killcamPlayTimeMs;
+        this.killcamPlayTimeMs += dt * 1000 * 0.65;
+
+        if (this.killcamPlayTimeMs >= lastT + holdMs) {
+          this.finishKillcam();
+        } else {
+          const clampedMs = Math.min(lastT, Math.max(firstT, this.killcamPlayTimeMs));
+          let idx = 0;
+          while (idx < frames.length - 2 && frames[idx + 1].t < clampedMs) {
+            idx++;
+          }
+          const fA = frames[idx];
+          const fB = frames[Math.min(frames.length - 1, idx + 1)];
+          const span = Math.max(1, fB.t - fA.t);
+          const alpha = fB === fA ? 1 : THREE.MathUtils.clamp((clampedMs - fA.t) / span, 0, 1);
+
+          // Trigger recorded weapon tracers crossed during this playback step
+          for (const shot of this.replayShots) {
+            if (shot.t > prevPlayMs && shot.t <= clampedMs) {
+              this.spawnTracer(
+                _vec3A.set(shot.sx, shot.sy, shot.sz),
+                _vec3B.set(shot.ex, shot.ey, shot.ez),
+                shot.color,
+                false
+              );
+            }
+          }
+
+          const killerPoseA = fA.actors[this.killcamKillerId];
+          const killerPoseB = fB.actors[this.killcamKillerId] ?? killerPoseA;
+          if (killerPoseA) {
+            const eyeA = killerPoseA.crouching ? PLAYER_CROUCH_EYE_HEIGHT : PLAYER_EYE_HEIGHT;
+            const eyeB = killerPoseB.crouching ? PLAYER_CROUCH_EYE_HEIGHT : PLAYER_EYE_HEIGHT;
+            this.camera.position.set(
+              THREE.MathUtils.lerp(killerPoseA.x, killerPoseB.x, alpha),
+              THREE.MathUtils.lerp(killerPoseA.y + eyeA, killerPoseB.y + eyeB, alpha),
+              THREE.MathUtils.lerp(killerPoseA.z, killerPoseB.z, alpha)
+            );
+            this.camera.rotation.order = 'YXZ';
+            this.camera.rotation.set(
+              THREE.MathUtils.lerp(killerPoseA.pitch, killerPoseB.pitch, alpha),
+              lerpAngle(killerPoseA.yaw, killerPoseB.yaw, alpha),
+              0
+            );
+          }
+
+          const applyReplayRig = (
+            id: string,
+            rig: CharacterRig,
+            walkRef: { walkPhase: number }
+          ) => {
+            if (id === this.killcamKillerId) {
+              rig.root.visible = false;
+              return;
+            }
+            const pA = fA.actors[id];
+            if (!pA) {
+              rig.root.visible = false;
+              return;
+            }
+            const pB = fB.actors[id] ?? pA;
+            rig.root.visible = pA.alive;
+            if (!pA.alive) return;
+            const nx = THREE.MathUtils.lerp(pA.x, pB.x, alpha);
+            const ny = THREE.MathUtils.lerp(pA.y, pB.y, alpha);
+            const nz = THREE.MathUtils.lerp(pA.z, pB.z, alpha);
+            const moved = Math.hypot(nx - rig.root.position.x, nz - rig.root.position.z);
+            rig.root.position.set(nx, ny, nz);
+            rig.root.rotation.y = lerpAngle(pA.yaw, pB.yaw, alpha);
+            rig.body.position.y = THREE.MathUtils.damp(rig.body.position.y, pA.crouching ? -0.45 : 0, 16, dt);
+            if (rig.currentWeaponId !== pA.weaponId) {
+              this.swapRigWeapon(rig, pA.weaponId);
+            }
+            if (moved > 0.005) {
+              walkRef.walkPhase += dt * 9;
+              const swing = Math.sin(walkRef.walkPhase) * 0.45;
+              rig.leftLeg.rotation.x = swing;
+              rig.rightLeg.rotation.x = -swing;
+            } else {
+              rig.leftLeg.rotation.x *= 0.85;
+              rig.rightLeg.rotation.x *= 0.85;
+            }
+          };
+
+          for (const bot of this.bots) {
+            applyReplayRig(bot.id, bot.rig, bot);
+          }
+          for (const [id, entry] of this.remoteRigs.entries()) {
+            applyReplayRig(id, entry.rig, entry);
+          }
+          if (this.killcamLocalRig) {
+            const pA = fA.actors[this.localPlayerId];
+            if (!pA || !pA.alive) {
+              this.killcamLocalRig.root.visible = false;
+            } else {
+              const pB = fB.actors[this.localPlayerId] ?? pA;
+              this.killcamLocalRig.root.visible = true;
+              const nx = THREE.MathUtils.lerp(pA.x, pB.x, alpha);
+              const ny = THREE.MathUtils.lerp(pA.y, pB.y, alpha);
+              const nz = THREE.MathUtils.lerp(pA.z, pB.z, alpha);
+              const moved = Math.hypot(nx - this.killcamLocalRig.root.position.x, nz - this.killcamLocalRig.root.position.z);
+              this.killcamLocalRig.root.position.set(nx, ny, nz);
+              this.killcamLocalRig.root.rotation.y = lerpAngle(pA.yaw, pB.yaw, alpha);
+              this.killcamLocalRig.body.position.y = THREE.MathUtils.damp(this.killcamLocalRig.body.position.y, pA.crouching ? -0.45 : 0, 16, dt);
+              if (this.killcamLocalRig.currentWeaponId !== pA.weaponId) {
+                this.swapRigWeapon(this.killcamLocalRig, pA.weaponId);
+              }
+              if (moved > 0.005) {
+                this.killcamLocalWalkPhase += dt * 9;
+                const swing = Math.sin(this.killcamLocalWalkPhase) * 0.45;
+                this.killcamLocalRig.leftLeg.rotation.x = swing;
+                this.killcamLocalRig.rightLeg.rotation.x = -swing;
+              } else {
+                this.killcamLocalRig.leftLeg.rotation.x *= 0.85;
+                this.killcamLocalRig.rightLeg.rotation.x *= 0.85;
+              }
+            }
+          }
+        }
+      }
+
+      // Practice round & mode state machine
+      if (this.engineMode === 'practice' && !this.killcamActive) {
         if (this.phase === 'weapon-pick') {
           this.phaseTimer -= dt;
           this.timeRemainingSec = Math.max(0, this.phaseTimer);
@@ -2252,8 +3325,88 @@ export class BlockfrontEngine {
           }
         } else if (this.phase === 'playing' || this.phase === 'sudden-death') {
           this.timeRemainingSec -= dt;
+
+          // Gun Game & KOTH Respawns
+          if (this.practiceVariant === 'gun-game' || this.practiceVariant === 'koth') {
+            if (!this.alive && this.playerRespawnAt > 0 && now >= this.playerRespawnAt) {
+              this.playerRespawnAt = 0;
+              const spList = this.practiceVariant === 'gun-game' ? this.arena.spawnsFfa : this.arena.spawnsBlue;
+              const sp = spList[Math.floor(Math.random() * spList.length)] ?? this.arena.spawnsBlue[0];
+              this.playerPos.set(sp.x, sp.y, sp.z);
+              this.playerVel.set(0, 0, 0);
+              this.yaw = sp.yaw;
+              this.pitch = 0;
+              this.hp = MAX_PLAYER_HP;
+              this.alive = true;
+              this.reloading = false;
+              this.resetRoundAmmo();
+              if (this.practiceVariant === 'gun-game' && this.gunGameOverrideId) {
+                this.applyGunGameTierWeapon(this.gunGameOverrideId);
+              }
+            }
+            for (const bot of this.bots) {
+              const rAt = this.botRespawnMap.get(bot.id);
+              if (!bot.alive && rAt && now >= rAt) {
+                this.botRespawnMap.delete(bot.id);
+                const spList = this.practiceVariant === 'gun-game' ? this.arena.spawnsFfa : bot.team === 'blue' ? this.arena.spawnsBlue : this.arena.spawnsRed;
+                const sp = spList[Math.floor(Math.random() * spList.length)] ?? this.arena.spawnsRed[0];
+                bot.pos.set(sp.x, sp.y, sp.z);
+                bot.vel.set(0, 0, 0);
+                bot.yaw = sp.yaw;
+                bot.hp = MAX_PLAYER_HP;
+                bot.alive = true;
+                bot.rig.root.visible = true;
+                bot.fireTimer = 0.8;
+              }
+            }
+          }
+
+          // KOTH hill capture & rotation
+          if (this.practiceVariant === 'koth' && this.kothHill) {
+            this.kothRotateTimer -= dt;
+            if (this.kothRotateTimer <= 0) {
+              const hills = getKothHillsForArena(this.arena.id);
+              this.kothHillIdx = (this.kothHillIdx + 1) % hills.length;
+              const h = hills[this.kothHillIdx];
+              this.kothRotateTimer = 45;
+              this.kothHill = {
+                x: h.x, y: h.y, z: h.z, radius: h.radius,
+                owner: 'neutral', contested: false, rotatesInSec: 45, index: this.kothHillIdx,
+              };
+            }
+            const hill = this.kothHill;
+            hill.rotatesInSec = Math.max(0, Math.ceil(this.kothRotateTimer));
+            let blueIn = this.alive && Math.hypot(this.playerPos.x - hill.x, this.playerPos.z - hill.z) <= hill.radius ? 1 : 0;
+            let redIn = 0;
+            for (const b of this.bots) {
+              if (!b.alive) continue;
+              if (Math.hypot(b.pos.x - hill.x, b.pos.z - hill.z) <= hill.radius) {
+                if (b.team === 'blue') blueIn++;
+                else if (b.team === 'red') redIn++;
+              }
+            }
+            hill.contested = blueIn > 0 && redIn > 0;
+            hill.owner = hill.contested ? 'neutral' : blueIn > 0 ? 'blue' : redIn > 0 ? 'red' : 'neutral';
+            this.updateKothVisual(hill);
+            if (!hill.contested && hill.owner !== 'neutral') {
+              this.kothPointAccum += dt;
+              if (this.kothPointAccum >= 1) {
+                const pts = Math.floor(this.kothPointAccum);
+                this.kothPointAccum -= pts;
+                if (hill.owner === 'blue') this.scoreBlue = Math.min(100, this.scoreBlue + pts);
+                else this.scoreRed = Math.min(100, this.scoreRed + pts);
+                if (this.scoreBlue >= 100 || this.scoreRed >= 100) {
+                  this.finishPracticeMatch(this.scoreBlue >= 100 ? 'win' : 'loss', 'Hill score limit reached', this.localPlayerId, this.localCallsign, this.getActiveWeapon().name, false);
+                }
+              }
+            }
+          }
+
           if (this.timeRemainingSec <= 0) {
-            if (this.phase === 'playing') {
+            if (this.practiceVariant === 'gun-game' || this.practiceVariant === 'koth') {
+              const res: 'win' | 'loss' | 'draw' = this.scoreBlue > this.scoreRed ? 'win' : this.scoreRed > this.scoreBlue ? 'loss' : 'draw';
+              this.finishPracticeMatch(res, 'Match time expired');
+            } else if (this.phase === 'playing') {
               this.phase = 'sudden-death';
               this.timeRemainingSec = 15;
               this.roundReason = 'Sudden Death — zone shrinking';
@@ -2264,7 +3417,7 @@ export class BlockfrontEngine {
               else this.endPracticeRound('red', `Sudden Death HP (${botHp} vs ${myHp})`);
             }
           }
-          if (this.phase === 'sudden-death') {
+          if (this.phase === 'sudden-death' && this.practiceVariant === 'duel') {
             this.suddenDeathRadius = Math.max(4, (this.timeRemainingSec / 15) * this.arena.suddenDeathRadius);
             if (Math.hypot(this.playerPos.x, this.playerPos.z) > this.suddenDeathRadius && this.alive) {
               this.hp -= Math.ceil(16 * dt);
@@ -2286,7 +3439,7 @@ export class BlockfrontEngine {
       }
 
       // Remote player interpolation (online)
-      if (this.engineMode === 'online') {
+      if (this.engineMode === 'online' && !this.killcamActive) {
         for (const entry of this.remoteRigs.values()) {
           const prevX = entry.rig.root.position.x;
           const prevZ = entry.rig.root.position.z;
@@ -2316,6 +3469,15 @@ export class BlockfrontEngine {
       }
 
       this.updateMovement(dt);
+
+      // Record 25Hz replay frames during live combat for Killcam & Final-Kill Replay
+      if ((this.engineMode === 'practice' || this.engineMode === 'online') && (this.phase === 'playing' || this.phase === 'sudden-death') && !this.killcamActive) {
+        this.replaySampleAccum += dt;
+        if (this.replaySampleAccum >= 0.04) {
+          this.replaySampleAccum %= 0.04;
+          this.recordReplayFrame(now);
+        }
+      }
 
       // Update FX tracers & sparks
       for (let i = this.tracers.length - 1; i >= 0; i--) {
@@ -2378,6 +3540,229 @@ export class BlockfrontEngine {
     this.frameId = window.setTimeout(poll, 5);
   }
 
+  private recordReplayFrame(t: number) {
+    const actors: Record<string, ReplayActorPose> = {
+      [this.localPlayerId]: {
+        x: this.playerPos.x,
+        y: this.playerPos.y,
+        z: this.playerPos.z,
+        yaw: this.yaw,
+        pitch: this.pitch,
+        crouching: this.crouching,
+        alive: this.alive,
+        weaponId: this.getActiveWeapon().id,
+      },
+    };
+    for (const bot of this.bots) {
+      actors[bot.id] = {
+        x: bot.pos.x,
+        y: bot.pos.y,
+        z: bot.pos.z,
+        yaw: bot.yaw,
+        pitch: bot.pitch,
+        crouching: bot.crouching,
+        alive: bot.alive,
+        weaponId: bot.weaponId,
+      };
+    }
+    for (const [id, entry] of this.remoteRigs.entries()) {
+      actors[id] = {
+        x: entry.rig.root.position.x,
+        y: entry.rig.root.position.y,
+        z: entry.rig.root.position.z,
+        yaw: entry.rig.root.rotation.y,
+        pitch: entry.state.pitch,
+        crouching: entry.state.crouching,
+        alive: entry.state.alive,
+        weaponId: entry.state.weaponId,
+      };
+    }
+    this.replayBuffer.push({ t, actors });
+    if (this.replayBuffer.length > 110) {
+      this.replayBuffer.shift();
+    }
+  }
+
+  private getSpectatorTarget(): { id: string; callsign: string; team: TeamId; x: number; y: number; z: number; yaw: number } | null {
+    const pool = this.engineMode === 'online' && this.lastOnlineSnapshot
+      ? this.lastOnlineSnapshot.players
+          .filter((p) => p.id !== this.localPlayerId && p.alive)
+          .map((p) => ({ id: p.id, callsign: p.callsign, team: p.team, x: p.x, y: p.y, z: p.z, yaw: p.yaw }))
+      : this.bots
+          .filter((b) => b.alive)
+          .map((b) => ({ id: b.id, callsign: b.callsign, team: b.team, x: b.pos.x, y: b.pos.y, z: b.pos.z, yaw: b.yaw }));
+    if (pool.length === 0) return null;
+    return pool.find((p) => p.id === this.spectatorTargetId) ?? pool[0];
+  }
+
+  private hasEnemyUnderCrosshair(): boolean {
+    const w = this.getActiveWeapon();
+    if (w.slot === 'utility') return false;
+    this.camera.getWorldDirection(_dirVec);
+    const ox = this.camera.position.x;
+    const oy = this.camera.position.y;
+    const oz = this.camera.position.z;
+    const maxR = w.slot === 'melee' ? (w.meleeRange ?? 3.2) + 0.4 : w.range;
+    const wallDist = raycastArena(this.arena, ox, oy, oz, _dirVec.x, _dirVec.y, _dirVec.z, maxR) ?? maxR;
+
+    if (this.engineMode === 'practice') {
+      for (const bot of this.bots) {
+        if (!bot.alive || !this.isOpposingTeam(this.localTeam, this.localPlayerId, bot.team, bot.id)) continue;
+        if (raycastPlayerHitbox(ox, oy, oz, _dirVec.x, _dirVec.y, _dirVec.z, bot.pos.x, bot.pos.y, bot.pos.z, bot.crouching, wallDist)) {
+          return true;
+        }
+      }
+    } else if (this.engineMode === 'online') {
+      for (const entry of this.remoteRigs.values()) {
+        const st = entry.state;
+        if (!st.alive || !this.isOpposingTeam(this.localTeam, this.localPlayerId, st.team, st.id)) continue;
+        if (raycastPlayerHitbox(ox, oy, oz, _dirVec.x, _dirVec.y, _dirVec.z, entry.rig.root.position.x, entry.rig.root.position.y, entry.rig.root.position.z, st.crouching, wallDist)) {
+          return true;
+        }
+      }
+    } else if (this.engineMode === 'hub' && this.hubHandle) {
+      for (const d of this.hubHandle.dummies) {
+        if (!d.alive) continue;
+        if (raycastPlayerHitbox(ox, oy, oz, _dirVec.x, _dirVec.y, _dirVec.z, d.x, d.y, d.z, false, wallDist)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private angleDiff(from: number, to: number): number {
+    let d = (to - from) % (Math.PI * 2);
+    if (d > Math.PI) d -= Math.PI * 2;
+    if (d < -Math.PI) d += Math.PI * 2;
+    return d;
+  }
+
+  private isAimAssistActive(): boolean {
+    const mode = this.settings.aimAssist ?? 'auto';
+    if (mode === 'off') return false;
+    if (mode === 'on') return true;
+    if (this.settings.touchControls === 'off') return false;
+    if (this.settings.touchControls === 'on') return true;
+    return this.hasCoarsePointer || performance.now() - this.lastTouchInputAt < 12000;
+  }
+
+  private findAimAssistTarget(): {
+    dYaw: number;
+    dPitch: number;
+    angDist: number;
+    maxCone: number;
+    dist: number;
+  } | null {
+    if (!this.alive || this.killcamActive) return null;
+    if (this.engineMode !== 'practice' && this.engineMode !== 'online' && this.engineMode !== 'hub') return null;
+    if (this.engineMode !== 'hub' && this.phase !== 'playing' && this.phase !== 'sudden-death') return null;
+
+    const w = this.getActiveWeapon();
+    if (w.slot === 'utility') return null;
+
+    const maxRange = w.slot === 'melee' ? (w.meleeRange ?? 3.2) + 1.2 : Math.min(w.range, 56);
+    const maxCone = this.ads ? (w.isScoped ? 0.105 : 0.14) : 0.175;
+    const camX = this.playerPos.x;
+    const camY = this.playerPos.y + this.eyeHeightCurrent;
+    const camZ = this.playerPos.z;
+
+    let best: { dYaw: number; dPitch: number; angDist: number; maxCone: number; dist: number } | null = null;
+
+    const considerCandidate = (tx: number, tyBase: number, tz: number, crouching: boolean) => {
+      const chestY = tyBase + (crouching ? 0.94 : 1.32);
+      const headY = tyBase + (crouching ? 1.15 : 1.56);
+      const dx = tx - camX;
+      const dz = tz - camZ;
+      const horizDist = Math.hypot(dx, dz);
+
+      // Keep aim assist centered around upper chest, while gently honoring crosshair already near head height
+      const dyChest = chestY - camY;
+      const dyHead = headY - camY;
+      const pitchChest = THREE.MathUtils.clamp(Math.atan2(dyChest, Math.max(0.05, horizDist)), -Math.PI / 2 + 0.06, Math.PI / 2 - 0.06);
+      const pitchHead = THREE.MathUtils.clamp(Math.atan2(dyHead, Math.max(0.05, horizDist)), -Math.PI / 2 + 0.06, Math.PI / 2 - 0.06);
+      const targetPitch = Math.abs(pitchHead - this.pitch) < Math.abs(pitchChest - this.pitch) * 0.72 ? pitchHead : pitchChest;
+      const targetY = targetPitch === pitchHead ? headY : chestY;
+
+      const dist = Math.hypot(dx, targetY - camY, dz);
+      if (dist < 0.75 || dist > maxRange) return;
+
+      const targetYaw = Math.atan2(-dx, -dz);
+      const dYaw = this.angleDiff(this.yaw, targetYaw);
+      const dPitch = targetPitch - this.pitch;
+      const angDist = Math.hypot(dYaw, dPitch);
+      if (angDist > maxCone) return;
+      if (best && angDist >= best.angDist) return;
+      if (!hasLineOfSight(this.arena, camX, camY, camZ, tx, targetY, tz)) return;
+
+      best = { dYaw, dPitch, angDist, maxCone, dist };
+    };
+
+    if (this.engineMode === 'practice') {
+      for (const bot of this.bots) {
+        if (!bot.alive || !this.isOpposingTeam(this.localTeam, this.localPlayerId, bot.team, bot.id)) continue;
+        considerCandidate(bot.pos.x, bot.pos.y, bot.pos.z, bot.crouching);
+      }
+    } else if (this.engineMode === 'online') {
+      for (const entry of this.remoteRigs.values()) {
+        const st = entry.state;
+        if (!st.alive || !this.isOpposingTeam(this.localTeam, this.localPlayerId, st.team, st.id)) continue;
+        considerCandidate(entry.rig.root.position.x, entry.rig.root.position.y, entry.rig.root.position.z, st.crouching);
+      }
+    } else if (this.engineMode === 'hub' && this.hubHandle) {
+      for (const d of this.hubHandle.dummies) {
+        if (!d.alive) continue;
+        considerCandidate(d.x, d.y, d.z, false);
+      }
+    }
+
+    return best;
+  }
+
+  private computeAimFriction(
+    target: { dYaw: number; dPitch: number; angDist: number; maxCone: number },
+    dx: number,
+    dy: number
+  ): number {
+    const innerCone = target.maxCone * 0.86;
+    if (target.angDist >= innerCone) return 1;
+    const closeness = 1 - target.angDist / innerCone;
+    let scale = 1 - closeness * 0.44;
+    const lookDeltaYaw = -dx;
+    const pullingAway =
+      (target.dYaw > 0.008 && lookDeltaYaw < 0) ||
+      (target.dYaw < -0.008 && lookDeltaYaw > 0) ||
+      (Math.abs(dy) > 0 && ((target.dPitch > 0.008 && dy > 0) || (target.dPitch < -0.008 && dy < 0)));
+    if (pullingAway && closeness > 0.35) {
+      scale *= 0.86;
+    }
+    return THREE.MathUtils.clamp(scale, 0.48, 1);
+  }
+
+  private applyAimAssist(dt: number, moveMag: number) {
+    if (!this.isAimAssistActive()) return;
+    const engaged =
+      performance.now() - this.lastAimInputAt < 380 ||
+      moveMag > 0.12 ||
+      this.ads ||
+      this.mouseDownLeft ||
+      this.touchFireHeld;
+    if (!engaged) return;
+
+    const target = this.findAimAssistTarget();
+    if (!target) return;
+
+    const w = this.getActiveWeapon();
+    const falloff = Math.max(0.2, 1 - target.angDist / target.maxCone);
+    let pullRate = this.ads ? (w.isScoped ? 4.2 : 7.0) : 4.4;
+    if (this.touchFireHeld || this.mouseDownLeft) pullRate += 2.6;
+    if (performance.now() - this.lastTouchInputAt < 600) pullRate *= 1.15;
+
+    const alpha = 1 - Math.exp(-pullRate * falloff * dt);
+    this.yaw += target.dYaw * alpha;
+    this.pitch = THREE.MathUtils.clamp(this.pitch + target.dPitch * alpha * 0.85, -Math.PI / 2 + 0.06, Math.PI / 2 - 0.06);
+  }
+
   private emitHud() {
     const w = this.getActiveWeapon();
     const players: NetPlayerState[] =
@@ -2408,6 +3793,7 @@ export class BlockfrontEngine {
               deaths: this.localDeaths,
               damage: this.localDamage,
               headshots: this.localHeadshots,
+              gunTier: this.gunGameTier,
             },
             ...this.bots.map((b) => ({
               id: b.id,
@@ -2434,6 +3820,7 @@ export class BlockfrontEngine {
               deaths: b.deaths,
               damage: b.damage,
               headshots: b.headshots,
+              gunTier: b.gunTier,
             })),
           ];
 
@@ -2443,6 +3830,10 @@ export class BlockfrontEngine {
     this.lastEmittedAds = this.ads;
     this.lastEmittedScoped = isScopedNow;
     this.lastEmittedZoomIdx = this.scopeZoomIndex;
+
+    const specTarget = !this.alive && !this.killcamActive && (this.phase === 'playing' || this.phase === 'sudden-death')
+      ? this.getSpectatorTarget()
+      : null;
 
     this.onHudUpdate({
       active: this.engineMode !== 'menu',
@@ -2505,6 +3896,32 @@ export class BlockfrontEngine {
       inspecting: this.inspectTimer > 0,
       rangeWeaponId: this.engineMode === 'hub' ? this.hubTestWeaponId : null,
       rangeWeaponName: this.engineMode === 'hub' && this.hubTestWeaponId ? getWeaponById(this.hubTestWeaponId).name : null,
+      kothHill: this.kothHill,
+      gunTier: this.gunGameTier,
+      gunMaxTier: GUN_GAME_LADDER.length,
+      killcam: this.killcamActive
+        ? {
+            killerName: this.killcamKillerName,
+            weaponName: this.killcamWeaponName,
+            headshot: this.killcamHeadshot,
+            remainingSec: Math.max(
+              0,
+              ((this.killcamFrames[this.killcamFrames.length - 1]?.t ?? this.killcamPlayTimeMs) + 450 - this.killcamPlayTimeMs) /
+                (1000 * 0.65)
+            ),
+            isFinalKill: this.killcamIsFinal,
+          }
+        : null,
+      spectating:
+        !this.alive && !this.killcamActive && (this.phase === 'playing' || this.phase === 'sudden-death')
+          ? {
+              targetId: specTarget?.id ?? '',
+              targetName: specTarget?.callsign ?? 'Free Cam',
+              targetTeam: specTarget?.team ?? 'blue',
+              freeCam: this.spectatorFreeCam || !specTarget,
+            }
+          : null,
+      weaponBreakdown: { ...this.weaponBreakdown },
       practiceResult: this.practiceResult,
     });
   }
@@ -2640,10 +4057,19 @@ export class BlockfrontEngine {
 
   private onMouseMove = (e: MouseEvent) => {
     if (!this.pointerLocked || this.engineMode === 'menu') return;
+    if (Math.abs(e.movementX) > 0 || Math.abs(e.movementY) > 0) {
+      this.lastAimInputAt = performance.now();
+    }
     const baseTan = Math.tan(THREE.MathUtils.degToRad(this.settings.fov / 2));
     const curTan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
     const zoomRatio = baseTan > 0 ? Math.min(1, curTan / baseTan) : 1;
-    const sens = 0.0022 * this.settings.sensitivity * zoomRatio;
+    let sens = 0.0022 * this.settings.sensitivity * zoomRatio;
+    if (this.isAimAssistActive()) {
+      const target = this.findAimAssistTarget();
+      if (target) {
+        sens *= this.computeAimFriction(target, e.movementX, e.movementY);
+      }
+    }
     this.yaw -= e.movementX * sens;
     const ySign = this.settings.invertY ? 1 : -1;
     this.pitch = THREE.MathUtils.clamp(this.pitch + e.movementY * sens * ySign, -Math.PI / 2 + 0.06, Math.PI / 2 - 0.06);
@@ -2731,6 +4157,12 @@ export class BlockfrontEngine {
     e.preventDefault();
   };
 
+  private onContextRestored = () => {
+    this.matLib = createMaterialLibrary(this.renderer);
+    this.loadArena(this.arena.id);
+    this.rebuildViewmodel();
+  };
+
   private bindEvents() {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
@@ -2744,6 +4176,7 @@ export class BlockfrontEngine {
     document.addEventListener('pointerlockerror', this.onPointerLockError);
     window.addEventListener('resize', this.onResize);
     this.renderer.domElement.addEventListener('webglcontextlost', this.onContextLost);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.onContextRestored);
   }
 
   public dispose() {
@@ -2765,6 +4198,7 @@ export class BlockfrontEngine {
     document.removeEventListener('pointerlockerror', this.onPointerLockError);
     window.removeEventListener('resize', this.onResize);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.onContextRestored);
     this.matLib.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentElement === this.container) {

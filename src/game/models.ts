@@ -299,11 +299,14 @@ export function buildWeaponModel(
     case 'paintball':
       part(group, 0.08, 0.1, 0.44, 0, 0.02, -0.08, bodyMat);
       part(group, 0.042, 0.042, 0.32, 0, 0.03, -0.44, darkMetal);
-      part(group, 0.12, 0.13, 0.18, 0, 0.14, -0.06, accentMat); // top hopper
+      // Side-offset feedneck + tournament hopper so center sightline is unobstructed
+      part(group, 0.045, 0.042, 0.055, 0.052, 0.08, -0.06, darkMetal, 0, 0, -0.45);
+      part(group, 0.1, 0.115, 0.18, 0.095, 0.125, -0.06, accentMat);
       part(group, 0.05, 0.14, 0.065, 0, -0.09, 0.04, gripMat, -0.22);
       part(group, 0.068, 0.068, 0.22, 0, -0.05, 0.22, darkMetal); // air tank stock
+      hollowOptic(group, 0.058, 0.044, 0.065, 0.105, -0.04, darkMetal, '#ec4899');
       muzzleOffset = new THREE.Vector3(0, 0.03, -0.62);
-      adsOffset = new THREE.Vector3(0, -0.085, -0.24);
+      adsOffset = new THREE.Vector3(0, -0.105, -0.24);
       break;
 
     case 'rpg':

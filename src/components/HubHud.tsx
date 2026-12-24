@@ -8,6 +8,9 @@ import { ScopeOverlay } from './ScopeOverlay';
 interface HubHudProps {
   hud: HudState;
   winStreak: number;
+  touchActive?: boolean;
+  mobileMenuOpen?: boolean;
+  onSetMobileMenuOpen?: (open: boolean) => void;
   onExitHub: () => void;
   onResumeLock: () => void;
   onTriggerAction: (action: HubInteractPrompt['action']) => void;
@@ -17,6 +20,9 @@ interface HubHudProps {
 export function HubHud({
   hud,
   winStreak,
+  touchActive = false,
+  mobileMenuOpen = false,
+  onSetMobileMenuOpen,
   onExitHub,
   onResumeLock,
   onTriggerAction,
@@ -28,13 +34,13 @@ export function HubHud({
     return () => window.clearInterval(id);
   }, []);
 
-  const showPause = !hud.pointerLocked;
+  const showPause = touchActive ? mobileMenuOpen : !hud.pointerLocked;
   const hitAlpha = Math.max(0, 1 - (now - hud.hitmarkerAt) / 210);
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 select-none overflow-hidden">
       {/* Shared Sniper / ACOG Scope Reticle for Shooting Range */}
-      {hud.pointerLocked && <ScopeOverlay hud={hud} />}
+      {(hud.pointerLocked || touchActive) && <ScopeOverlay hud={hud} />}
 
       {/* Floating Damage Numbers on Range Dummies */}
       {hud.damageNumbers.map((d) => {
@@ -75,25 +81,27 @@ export function HubHud({
       </div>
 
       {/* Top-Right Quick Controls Reminder */}
-      <div className="fixed right-5 top-4 flex items-center gap-2 rounded border border-white/15 bg-[#0f172a]/88 px-3.5 py-2 text-[11px] text-slate-300">
-        <span className="text-white font-semibold">V</span> Inspect
-        <span className="text-slate-600">·</span>
-        <span className="text-white font-semibold">F</span> Quick Melee
-        <span className="text-slate-600">·</span>
-        <span className="text-white font-semibold">C+Space</span> Slide-Jump
-        <span className="text-slate-600">·</span>
-        <span className="text-white font-semibold">ESC</span> Menu
-      </div>
+      {!touchActive && (
+        <div className="fixed right-5 top-4 flex items-center gap-2 rounded border border-white/15 bg-[#0f172a]/88 px-3.5 py-2 text-[11px] text-slate-300">
+          <span className="text-white font-semibold">V</span> Inspect
+          <span className="text-slate-600">·</span>
+          <span className="text-white font-semibold">F</span> Quick Melee
+          <span className="text-slate-600">·</span>
+          <span className="text-white font-semibold">C+Space</span> Slide-Jump
+          <span className="text-slate-600">·</span>
+          <span className="text-white font-semibold">ESC</span> Menu
+        </div>
+      )}
 
       {/* Center Crosshair */}
-      {!hud.isScoped && hud.pointerLocked && (
+      {!hud.isScoped && (hud.pointerLocked || touchActive) && (
         <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
           <div className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
         </div>
       )}
 
       {/* Hitmarker X (visible both hipfire AND while scoped in Shooting Range) */}
-      {hitAlpha > 0 && hud.pointerLocked && (
+      {hitAlpha > 0 && (hud.pointerLocked || touchActive) && (
         <div
           className="pointer-events-none fixed left-1/2 top-1/2 h-7 w-7 -translate-x-1/2 -translate-y-1/2"
           style={{ opacity: hitAlpha }}
@@ -110,7 +118,7 @@ export function HubHud({
       )}
 
       {/* Interactive Duel Pad / Station Prompt */}
-      {hud.hubPrompt && (
+      {hud.hubPrompt && !touchActive && (
         <div className="fixed bottom-28 left-1/2 -translate-x-1/2">
           <div
             className="flex items-center gap-3 rounded-md border bg-[#0f172a]/94 px-5 py-3 shadow-lg"
@@ -141,21 +149,23 @@ export function HubHud({
       )}
 
       {/* Bottom-Right Weapon Readout */}
-      <div className="fixed bottom-5 right-5 rounded border border-white/15 bg-[#0f172a]/90 px-4 py-2.5 text-right">
-        <div className="text-xs font-medium text-amber-400">{hud.activeWeaponName}</div>
-        {hud.activeSlot === 'melee' ? (
-          <div className="font-mono-nums text-2xl font-bold text-slate-200">Ready</div>
-        ) : (
-          <div className="flex items-baseline justify-end gap-1.5">
-            <span className="font-mono-nums text-3xl font-bold leading-none text-white">{hud.ammo}</span>
-            <span className="font-mono-nums text-xs text-slate-400">/ ∞</span>
-          </div>
-        )}
-      </div>
+      {!touchActive && (
+        <div className="fixed bottom-5 right-5 rounded border border-white/15 bg-[#0f172a]/90 px-4 py-2.5 text-right">
+          <div className="text-xs font-medium text-amber-400">{hud.activeWeaponName}</div>
+          {hud.activeSlot === 'melee' ? (
+            <div className="font-mono-nums text-2xl font-bold text-slate-200">Ready</div>
+          ) : (
+            <div className="flex items-baseline justify-end gap-1.5">
+              <span className="font-mono-nums text-3xl font-bold leading-none text-white">{hud.ammo}</span>
+              <span className="font-mono-nums text-xs text-slate-400">/ ∞</span>
+            </div>
+          )}
+        </div>
+      )}
 
-      {/* Hub Pause / Quick Navigation Drawer when pointer isn't locked */}
+      {/* Hub Pause / Quick Navigation Drawer */}
       {showPause && (
-        <div className="pointer-events-auto fixed inset-0 flex items-center justify-center bg-slate-950/60 p-4">
+        <div className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-slate-950/60 p-4">
           <div className="w-full max-w-2xl rounded-lg border border-white/15 bg-[#0f172a] p-6">
             <div className="flex items-center justify-between border-b border-white/10 pb-3">
               <div>
@@ -165,7 +175,10 @@ export function HubHud({
                 </p>
               </div>
               <button
-                onClick={onResumeLock}
+                onClick={() => {
+                  onSetMobileMenuOpen?.(false);
+                  if (!touchActive) onResumeLock();
+                }}
                 className="rounded bg-amber-500 px-5 py-2 text-sm font-bold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
               >
                 Walk Hub

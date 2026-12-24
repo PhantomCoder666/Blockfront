@@ -12,6 +12,7 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -23,6 +24,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
@@ -40,7 +42,15 @@ import {
   sanitizeCallsign,
   todayKey,
 } from '../shared/progression';
-import type { MatchRecord, PlayerProfile, PlayerSettings } from '../shared/types';
+import { getRankInfo, MAX_PRESTIGE } from '../shared/ranked';
+import type {
+  FriendRelation,
+  LeaderboardEntry,
+  MatchRecord,
+  PlayerProfile,
+  PlayerSettings,
+  WeaponMasteryEntry,
+} from '../shared/types';
 
 const app = initializeApp(firebaseConfig);
 // Explicitly pass firestoreDatabaseId from firebase-applet-config.json (Enterprise Edition requirement)
@@ -149,13 +159,39 @@ export async function signOutAccount(): Promise<void> {
   await signOut(auth);
 }
 
+function clampWeaponMastery(map?: Record<string, WeaponMasteryEntry>): Record<string, WeaponMasteryEntry> {
+  if (!map) return {};
+  const out: Record<string, WeaponMasteryEntry> = {};
+  const entries = Object.entries(map)
+    .sort((a, b) => (b[1]?.xp ?? 0) - (a[1]?.xp ?? 0))
+    .slice(0, 48);
+  for (const [k, v] of entries) {
+    if (!k || !v) continue;
+    out[String(k).slice(0, 40)] = {
+      kills: Math.max(0, Math.floor(v.kills ?? 0)),
+      headshots: Math.max(0, Math.floor(v.headshots ?? 0)),
+      damage: Math.max(0, Math.floor(v.damage ?? 0)),
+      xp: Math.max(0, Math.floor(v.xp ?? 0)),
+    };
+  }
+  return out;
+}
+
 function clampProfilePayload(p: PlayerProfile) {
+  const mmr = Math.max(0, Math.min(10000, Math.round(p.mmr ?? 1000)));
+  const peakMmr = Math.max(mmr, Math.min(10000, Math.round(p.rankedPeakMmr ?? mmr)));
   return {
     uid: p.uid,
     callsign: sanitizeCallsign(p.callsign),
     level: Math.max(1, Math.min(200, Math.floor(p.level))),
     xp: Math.max(0, Math.min(1_000_000, Math.floor(p.xp))),
     keys: Math.max(0, Math.min(1_000_000, Math.floor(p.keys))),
+    prestige: Math.max(0, Math.min(MAX_PRESTIGE, Math.floor(p.prestige ?? 0))),
+    mmr,
+    rankedWins: Math.max(0, Math.floor(p.rankedWins ?? 0)),
+    rankedMatches: Math.max(0, Math.floor(p.rankedMatches ?? 0)),
+    rankedPeakMmr: peakMmr,
+    weaponMastery: clampWeaponMastery(p.weaponMastery),
     loadout: {
       primary: String(p.loadout.primary).slice(0, 40),
       secondary: String(p.loadout.secondary).slice(0, 40),
@@ -246,6 +282,7 @@ export async function loadOrCreateProfile(user: User, preferredCallsign?: string
           updatedAt: serverTimestamp(),
         });
       }
+      void syncPublicDirectoryAndLeaderboard(profile).catch(() => {});
       return profile;
     }
 
@@ -271,6 +308,7 @@ export async function loadOrCreateProfile(user: User, preferredCallsign?: string
       updatedAt: serverTimestamp(),
     });
 
+    void syncPublicDirectoryAndLeaderboard(fresh).catch(() => {});
     return fresh;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -287,8 +325,143 @@ export async function saveProfileToCloud(profile: PlayerProfile): Promise<void> 
       ...clampProfilePayload(profile),
       updatedAt: serverTimestamp(),
     });
+    void syncPublicDirectoryAndLeaderboard(profile).catch(() => {});
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+function toCallsignKey(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 20);
+}
+
+export async function syncPublicDirectoryAndLeaderboard(profile: PlayerProfile): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || profile.isGuest || user.uid !== profile.uid) return;
+
+  const mmr = Math.max(0, Math.min(10000, Math.round(profile.mmr ?? 1000)));
+  const rankInfo = getRankInfo(mmr);
+
+  await setDoc(doc(db, 'leaderboard', user.uid), {
+    uid: user.uid,
+    callsign: sanitizeCallsign(profile.callsign),
+    mmr,
+    rankTier: rankInfo.label,
+    prestige: Math.max(0, Math.min(MAX_PRESTIGE, Math.floor(profile.prestige ?? 0))),
+    level: Math.max(1, Math.min(200, Math.floor(profile.level))),
+    wins: Math.max(0, Math.floor(profile.stats.wins)),
+    eliminations: Math.max(0, Math.floor(profile.stats.eliminations)),
+    winStreak: Math.max(0, Math.floor(profile.stats.winStreak)),
+    updatedAt: serverTimestamp(),
+  });
+
+  const cKey = toCallsignKey(profile.callsign);
+  if (cKey.length >= 2) {
+    const dirRef = doc(db, 'directory', cKey);
+    const existingSnap = await getDoc(dirRef).catch(() => null);
+    if (!existingSnap || !existingSnap.exists() || existingSnap.data()?.uid === user.uid) {
+      await setDoc(dirRef, {
+        uid: user.uid,
+        callsign: sanitizeCallsign(profile.callsign),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }
+}
+
+export async function loadGlobalLeaderboard(topN = 50): Promise<LeaderboardEntry[]> {
+  if (!auth.currentUser) return [];
+  try {
+    const q = query(
+      collection(db, 'leaderboard'),
+      where('mmr', '>=', 0),
+      orderBy('mmr', 'desc'),
+      limit(Math.max(1, Math.min(50, topN)))
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as LeaderboardEntry);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'leaderboard');
+  }
+}
+
+export async function lookupPlayerByCallsign(callsign: string): Promise<{ uid: string; callsign: string } | null> {
+  if (!auth.currentUser) return null;
+  const cKey = toCallsignKey(callsign);
+  if (cKey.length < 2) return null;
+  try {
+    const snap = await getDoc(doc(db, 'directory', cKey));
+    if (!snap.exists()) return null;
+    const data = snap.data() as { uid: string; callsign: string };
+    return { uid: data.uid, callsign: data.callsign };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `directory/${cKey}`);
+  }
+}
+
+export function friendshipEdgeId(uidA: string, uidB: string): string {
+  return uidA < uidB ? `${uidA}_${uidB}` : `${uidB}_${uidA}`;
+}
+
+export async function loadFriendships(uid: string): Promise<FriendRelation[]> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) return [];
+  try {
+    const q = query(collection(db, 'friendships'), where('users', 'array-contains', uid), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as FriendRelation);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'friendships');
+  }
+}
+
+export async function sendFriendRequest(
+  me: { uid: string; callsign: string },
+  targetUid: string,
+  targetCallsign: string
+): Promise<void> {
+  if (!auth.currentUser || auth.currentUser.uid !== me.uid || me.uid === targetUid) return;
+  const edgeId = friendshipEdgeId(me.uid, targetUid);
+  const path = `friendships/${edgeId}`;
+  try {
+    const users = me.uid < targetUid ? [me.uid, targetUid] : [targetUid, me.uid];
+    await setDoc(doc(db, 'friendships', edgeId), {
+      id: edgeId,
+      users,
+      profiles: {
+        [me.uid]: sanitizeCallsign(me.callsign),
+        [targetUid]: sanitizeCallsign(targetCallsign),
+      },
+      requesterId: me.uid,
+      addresseeId: targetUid,
+      status: 'pending',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function acceptFriendRequest(edgeId: string): Promise<void> {
+  if (!auth.currentUser) return;
+  const path = `friendships/${edgeId}`;
+  try {
+    await updateDoc(doc(db, 'friendships', edgeId), {
+      status: 'accepted',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function removeFriendRelation(edgeId: string): Promise<void> {
+  if (!auth.currentUser) return;
+  const path = `friendships/${edgeId}`;
+  try {
+    await deleteDoc(doc(db, 'friendships', edgeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -318,6 +491,9 @@ export async function saveAccountSettings(uid: string, settings: PlayerSettings)
         crosshairColor: String(settings.crosshairColor).slice(0, 12),
         invertY: Boolean(settings.invertY),
         showDamageNumbers: Boolean(settings.showDamageNumbers),
+        touchControls: settings.touchControls ?? 'auto',
+        autoFire: Boolean(settings.autoFire),
+        aimAssist: settings.aimAssist === 'on' || settings.aimAssist === 'off' ? settings.aimAssist : 'auto',
       },
       updatedAt: serverTimestamp(),
     });

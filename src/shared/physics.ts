@@ -373,13 +373,13 @@ export function stepProjectile(
   }
 }
 
-export function getFloorHeightAt(arena: ArenaSpec, x: number, z: number, maxFootY = 2.0): number {
+export function getFloorHeightAt(arena: ArenaSpec, x: number, z: number, maxFootY = 2.0, radius = 0): number {
   let best = 0;
   for (let i = 0; i < arena.blocks.length; i++) {
     const b = arena.blocks[i];
     if (b.collidable === false) continue;
-    const hw = b.w / 2;
-    const hd = b.d / 2;
+    const hw = b.w / 2 + radius;
+    const hd = b.d / 2 + radius;
     if (x >= b.x - hw && x <= b.x + hw && z >= b.z - hd && z <= b.z + hd) {
       const top = b.y + b.h;
       if (top <= maxFootY && top > best) {

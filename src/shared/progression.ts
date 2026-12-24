@@ -7,7 +7,7 @@ export const CALLSIGN_REGEX = '^[a-zA-Z0-9_\\- ]{2,20}$';
 export const CALLSIGN_MIN = 2;
 export const CALLSIGN_MAX = 20;
 export const MAX_UNLOCKED_WEAPONS = 64;
-export const MAX_UNLOCKED_SKINS = 30;
+export const MAX_UNLOCKED_SKINS = 48;
 
 export const DEFAULT_SETTINGS: PlayerSettings = {
   sensitivity: 1.0,
@@ -17,6 +17,9 @@ export const DEFAULT_SETTINGS: PlayerSettings = {
   crosshairColor: '#22c55e',
   invertY: false,
   showDamageNumbers: true,
+  touchControls: 'auto',
+  autoFire: false,
+  aimAssist: 'auto',
 };
 
 export function todayKey(): string {
@@ -46,7 +49,7 @@ export function calculateMatchRewards(
   headshots: number,
   damage: number
 ): { xpEarned: number; keysEarned: number } {
-  const modeMult = mode === 'practice' ? 0.6 : mode === 'custom' ? 0.5 : 1.0;
+  const modeMult = mode === 'ranked-1v1' || mode === 'ranked-2v2' ? 1.35 : mode === 'practice' ? 0.6 : mode === 'custom' ? 0.5 : 1.0;
   const baseXp = result === 'win' ? 180 : result === 'draw' ? 110 : 85;
   const xpEarned = Math.round((baseXp + eliminations * 30 + headshots * 18 + Math.min(200, damage * 0.12)) * modeMult);
 
@@ -129,6 +132,12 @@ export function createDefaultProfile(uid: string, callsign: string, isGuest = fa
     level: 1,
     xp: 0,
     keys: 60, // generous starter keys so players can unlock their first extra weapon right away
+    prestige: 0,
+    mmr: 1000,
+    rankedWins: 0,
+    rankedMatches: 0,
+    rankedPeakMmr: 1000,
+    weaponMastery: {},
     loadout: { ...DEFAULT_LOADOUT },
     skins: { ...DEFAULT_SKINS },
     unlockedWeapons: ['vanguard-ar4', 'p14-sidearm', 'combat-blade', 'frag-cube'],

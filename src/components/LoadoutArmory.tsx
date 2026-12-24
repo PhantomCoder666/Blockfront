@@ -1,6 +1,7 @@
-import { Check, Lock } from 'lucide-react';
+import { Check, Flame, Lock } from 'lucide-react';
 import { useState } from 'react';
 import { WeaponPreview } from '../game/WeaponPreview';
+import { getMasteryProgress } from '../shared/mastery';
 import type { PlayerProfile, WeaponSlot, WeaponSpec } from '../shared/types';
 import { FINISHERS, getWeaponById, getWeaponsBySlot, SKINS } from '../shared/weapons';
 
@@ -38,6 +39,8 @@ export function LoadoutArmory({
   const equippedId = profile.loadout[slot];
   const equippedSkinId = profile.skins[slot];
   const isWeaponUnlocked = profile.unlockedWeapons.includes(activeWeapon.id) || activeWeapon.unlockCost === 0;
+  const masteryEntry = profile.weaponMastery?.[activeWeapon.id];
+  const mastery = getMasteryProgress(masteryEntry);
 
   const selectSlot = (next: WeaponSlot) => {
     setSlot(next);
@@ -195,12 +198,34 @@ export function LoadoutArmory({
             </div>
           </div>
 
+          {/* Weapon Mastery Progress */}
+          <div className="rounded border border-amber-400/20 bg-[#0b1120] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 font-semibold text-white">
+                <Flame className="h-3.5 w-3.5 text-amber-400" />
+                <span>Weapon Mastery · Tier {mastery.level} / 5</span>
+              </div>
+              <div className="flex items-center gap-3 font-mono-nums text-[11px] text-slate-300">
+                <span>{masteryEntry?.kills ?? 0} Kills</span>
+                <span>·</span>
+                <span>{masteryEntry?.headshots ?? 0} HS</span>
+                <span>·</span>
+                <span className="text-amber-300">
+                  {mastery.nextMilestone ? `Next: ${mastery.nextMilestone.name} (${mastery.xp}/${mastery.nextMilestone.xpRequired} XP)` : 'Max Mastery Reached'}
+                </span>
+              </div>
+            </div>
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-sm bg-slate-800">
+              <div className="h-full bg-amber-400 transition-all" style={{ width: `${mastery.pct}%` }} />
+            </div>
+          </div>
+
           {/* Wraps / Skins */}
           <div className="border-t border-white/10 pt-4">
             <div className="mb-3 text-sm font-semibold text-white">Wraps for {slot}</div>
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
               {SKINS.map((sk) => {
-                const isExclusive = Boolean(sk.battlePassExclusive);
+                const isExclusive = Boolean(sk.battlePassExclusive || sk.masteryExclusive);
                 const unlocked = profile.unlockedSkins.includes(sk.id) || (!isExclusive && sk.unlockCost === 0);
                 const equipped = equippedSkinId === sk.id;
                 return (
@@ -228,7 +253,15 @@ export function LoadoutArmory({
                     <div className="min-w-0">
                       <div className="truncate text-xs font-semibold text-white">{sk.name}</div>
                       <div className="font-mono-nums text-[11px] text-slate-400">
-                        {equipped ? 'Active' : unlocked ? 'Equip' : isExclusive ? 'Season 1 Pass' : `${sk.unlockCost} Keys`}
+                        {equipped
+                          ? 'Active'
+                          : unlocked
+                          ? 'Equip'
+                          : sk.masteryExclusive
+                          ? 'Weapon Mastery'
+                          : sk.battlePassExclusive
+                          ? 'Season 1 Pass'
+                          : `${sk.unlockCost} Keys`}
                       </div>
                     </div>
                   </button>

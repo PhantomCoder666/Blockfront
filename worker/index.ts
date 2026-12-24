@@ -1,17 +1,22 @@
 import { DurableObject } from 'cloudflare:workers';
 import { z } from 'zod';
-import { getArenaById, pickMapVoteOptions } from '../src/shared/maps';
+import { getArenaById, getKothHillsForArena, pickMapVoteOptions } from '../src/shared/maps';
+import { GUN_GAME_LADDER } from '../src/shared/mastery';
 import { raycastArena, raycastPlayerHitbox, stepProjectile } from '../src/shared/physics';
 import { calculateMatchRewards, sanitizeCallsign } from '../src/shared/progression';
+import { computeRankedDelta } from '../src/shared/ranked';
 import type {
   ActiveProjectile,
   ArenaSpec,
   GameMode,
   KillFeedEvent,
+  KothHillState,
   LobbySettings,
   LoadoutSelection,
   MatchPhase,
   NetPlayerState,
+  PartyState,
+  QueueMode,
   RoomSnapshot,
   ServerMessage,
   SkinSelection,
@@ -37,16 +42,27 @@ const RECONNECT_GRACE_MS = 45_000;
 const WEAPON_PICK_DURATION_MS = 15_000;
 const WS_OPEN = 1;
 
+const QUEUE_MODES: QueueMode[] = ['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'tdm', 'ffa', 'gun-game', 'koth'];
+
 interface ConnectedClient {
   ws: WebSocket;
   playerId: string;
   callsign: string;
   loadout: LoadoutSelection;
   skins: SkinSelection;
+  mmr: number;
+  prestige: number;
   reconnectToken: string;
   roomCode: string | null;
-  queueMode: Exclude<GameMode, 'practice' | 'custom'> | null;
+  partyCode: string | null;
+  queueMode: QueueMode | null;
   queuedAt: number;
+}
+
+interface InternalParty {
+  partyCode: string;
+  leaderId: string;
+  members: Map<string, { id: string; callsign: string; ready: boolean; mmr: number; prestige: number }>;
 }
 
 interface InternalPlayer extends NetPlayerState {
@@ -80,6 +96,9 @@ interface ServerRoom {
   roundReason: string;
   killFeed: KillFeedEvent[];
   projectiles: ActiveProjectile[];
+  kothHill: KothHillState | null;
+  kothAccumBlue: number;
+  kothAccumRed: number;
   lastTickAt: number;
   lastSnapshotAt: number;
   rewardsSent: boolean;
@@ -101,8 +120,8 @@ const SkinsSchema = z.object({
 
 const LobbySettingsSchema = z.object({
   roundsToWin: z.number().int().min(1).max(15).optional(),
-  scoreLimit: z.number().int().min(5).max(50).optional(),
-  roundTimeSec: z.number().int().min(30).max(180).optional(),
+  scoreLimit: z.number().int().min(5).max(100).optional(),
+  roundTimeSec: z.number().int().min(30).max(300).optional(),
   allowSwaps: z.boolean().optional(),
   botFill: z.boolean().optional(),
   botDifficulty: z.enum(['rookie', 'skilled', 'veteran']).optional(),
@@ -117,16 +136,18 @@ const ClientMsgSchema = z.discriminatedUnion('type', [
     callsign: z.string().min(1).max(30),
     loadout: LoadoutSchema,
     skins: SkinsSchema,
+    mmr: z.number().finite().min(0).max(5000).optional(),
+    prestige: z.number().int().min(0).max(20).optional(),
     reconnectToken: z.string().max(128).optional(),
   }),
   z.object({
     type: z.literal('queue:join'),
-    mode: z.enum(['1v1', '2v2', 'tdm', 'ffa']),
+    mode: z.enum(['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'tdm', 'ffa', 'gun-game', 'koth']),
   }),
   z.object({ type: z.literal('queue:leave') }),
   z.object({
     type: z.literal('lobby:create'),
-    mode: z.enum(['1v1', '2v2', 'practice', 'tdm', 'ffa', 'custom']),
+    mode: z.enum(['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'practice', 'tdm', 'ffa', 'gun-game', 'koth', 'custom']),
     settings: LobbySettingsSchema.optional(),
   }),
   z.object({ type: z.literal('lobby:join'), roomCode: z.string().min(4).max(8) }),
@@ -137,6 +158,21 @@ const ClientMsgSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('lobby:voteMap'), mapId: z.string().min(1).max(40) }),
   z.object({ type: z.literal('lobby:start') }),
   z.object({ type: z.literal('lobby:loadout'), loadout: LoadoutSchema, skins: SkinsSchema }),
+  z.object({ type: z.literal('party:create') }),
+  z.object({ type: z.literal('party:join'), partyCode: z.string().min(4).max(8) }),
+  z.object({ type: z.literal('party:leave') }),
+  z.object({ type: z.literal('party:ready'), ready: z.boolean() }),
+  z.object({ type: z.literal('party:inviteFriend'), targetPlayerId: z.string().min(2).max(128) }),
+  z.object({ type: z.literal('party:kick'), targetPlayerId: z.string().min(2).max(128) }),
+  z.object({
+    type: z.literal('party:queue'),
+    mode: z.enum(['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'tdm', 'ffa', 'gun-game', 'koth']),
+  }),
+  z.object({
+    type: z.literal('party:createCustom'),
+    mode: z.enum(['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'practice', 'tdm', 'ffa', 'gun-game', 'koth', 'custom']),
+  }),
+  z.object({ type: z.literal('friends:checkOnline'), ids: z.array(z.string().max(128)).max(50) }),
   z.object({
     type: z.literal('combat:move'),
     x: z.number().finite(),
@@ -172,11 +208,15 @@ const ClientMsgSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('match:rematch') }),
 ]);
 
-const QUEUE_REQUIRED: Record<Exclude<GameMode, 'practice' | 'custom'>, number> = {
+const QUEUE_REQUIRED: Record<QueueMode, number> = {
   '1v1': 2,
   '2v2': 4,
+  'ranked-1v1': 2,
+  'ranked-2v2': 4,
   tdm: 4,
   ffa: 3,
+  'gun-game': 3,
+  koth: 4,
 };
 
 function randomHex(bytes = 16): string {
@@ -195,16 +235,31 @@ function sanitizeLoadout(loadout: LoadoutSelection): LoadoutSelection {
 }
 
 function defaultSettingsForMode(mode: GameMode): LobbySettings {
-  const isRespawn = mode === 'tdm' || mode === 'ffa';
+  const isRespawn = mode === 'tdm' || mode === 'ffa' || mode === 'gun-game' || mode === 'koth';
   return {
     roundsToWin: 5,
-    scoreLimit: mode === 'tdm' ? 25 : 15,
-    roundTimeSec: isRespawn ? 300 : 90,
-    allowSwaps: true,
+    scoreLimit: mode === 'koth' ? 100 : mode === 'tdm' ? 25 : mode === 'gun-game' ? GUN_GAME_LADDER.length : 15,
+    roundTimeSec: mode === 'koth' ? 240 : isRespawn ? 300 : 90,
+    allowSwaps: mode !== 'gun-game',
     botFill: false,
     botDifficulty: 'skilled',
     selectedMapId: null,
     bannedWeapons: [],
+  };
+}
+
+function createInitialKothHill(arenaId: string): KothHillState {
+  const hills = getKothHillsForArena(arenaId);
+  const first = hills[0];
+  return {
+    x: first.x,
+    y: first.y,
+    z: first.z,
+    radius: first.radius,
+    owner: 'neutral',
+    contested: false,
+    rotatesInSec: 45,
+    index: 0,
   };
 }
 
@@ -213,11 +268,16 @@ export class BlockfrontServer extends DurableObject<Env> {
   private clientsByPlayerId = new Map<string, ConnectedClient>();
   private tokenToPlayerId = new Map<string, string>();
   private rooms = new Map<string, ServerRoom>();
-  private queues: Record<Exclude<GameMode, 'practice' | 'custom'>, string[]> = {
+  private parties = new Map<string, InternalParty>();
+  private queues: Record<QueueMode, string[]> = {
     '1v1': [],
     '2v2': [],
+    'ranked-1v1': [],
+    'ranked-2v2': [],
     tdm: [],
     ffa: [],
+    'gun-game': [],
+    koth: [],
   };
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -226,13 +286,7 @@ export class BlockfrontServer extends DurableObject<Env> {
   }
 
   private ensureTickLoop(): void {
-    const active =
-      this.rooms.size > 0 ||
-      this.queues['1v1'].length > 0 ||
-      this.queues['2v2'].length > 0 ||
-      this.queues.tdm.length > 0 ||
-      this.queues.ffa.length > 0;
-
+    const active = this.rooms.size > 0 || QUEUE_MODES.some((m) => this.queues[m].length > 0);
     if (active && this.tickTimer === null) {
       this.tickTimer = setInterval(() => this.tickAllRooms(), TICK_MS);
     } else if (!active && this.tickTimer !== null) {
@@ -241,7 +295,7 @@ export class BlockfrontServer extends DurableObject<Env> {
     }
   }
 
-  private genRoomCode(): string {
+  private genCode(existing: { has(k: string): boolean }): string {
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     let code = '';
     do {
@@ -249,7 +303,7 @@ export class BlockfrontServer extends DurableObject<Env> {
       for (let i = 0; i < 6; i++) {
         code += chars[Math.floor(Math.random() * chars.length)];
       }
-    } while (this.rooms.has(code));
+    } while (existing.has(code));
     return code;
   }
 
@@ -273,6 +327,40 @@ export class BlockfrontServer extends DurableObject<Env> {
         this.sendToPlayer(p.id, msg);
       }
     }
+  }
+
+  private partyToState(party: InternalParty): PartyState {
+    return {
+      partyCode: party.partyCode,
+      leaderId: party.leaderId,
+      members: Array.from(party.members.values()),
+    };
+  }
+
+  private broadcastParty(party: InternalParty): void {
+    const snap = this.partyToState(party);
+    for (const m of party.members.keys()) {
+      this.sendToPlayer(m, { type: 'party:snapshot', party: snap });
+    }
+  }
+
+  private removePlayerFromParty(playerId: string): void {
+    const c = this.clientsByPlayerId.get(playerId);
+    const code = c?.partyCode;
+    if (c) c.partyCode = null;
+    if (!code) return;
+    const party = this.parties.get(code);
+    if (!party) return;
+    party.members.delete(playerId);
+    this.sendToPlayer(playerId, { type: 'party:snapshot', party: null });
+    if (party.members.size === 0) {
+      this.parties.delete(code);
+      return;
+    }
+    if (party.leaderId === playerId) {
+      party.leaderId = Array.from(party.members.keys())[0];
+    }
+    this.broadcastParty(party);
   }
 
   private roomToSnapshot(room: ServerRoom): RoomSnapshot {
@@ -301,6 +389,9 @@ export class BlockfrontServer extends DurableObject<Env> {
       deaths: p.deaths,
       damage: p.damage,
       headshots: p.headshots,
+      gunTier: p.gunTier,
+      mmr: p.mmr,
+      prestige: p.prestige,
     }));
 
     return {
@@ -325,6 +416,7 @@ export class BlockfrontServer extends DurableObject<Env> {
       bannedWeapons: room.settings.bannedWeapons,
       killFeed: room.killFeed.slice(-5),
       projectiles: room.projectiles,
+      kothHill: room.kothHill,
       serverTime: Date.now(),
     };
   }
@@ -336,7 +428,7 @@ export class BlockfrontServer extends DurableObject<Env> {
     let ffaIdx = 0;
     for (const p of room.players.values()) {
       let sp = arena.spawnsBlue[0];
-      if (room.mode === 'ffa' || p.team === 'ffa') {
+      if (room.mode === 'ffa' || room.mode === 'gun-game' || p.team === 'ffa') {
         sp = arena.spawnsFfa[ffaIdx % arena.spawnsFfa.length];
         ffaIdx++;
       } else if (p.team === 'blue') {
@@ -357,8 +449,16 @@ export class BlockfrontServer extends DurableObject<Env> {
       p.crouching = false;
       p.sliding = false;
       p.respawnAt = null;
-      p.weaponId = p.loadout.primary;
-      p.skinId = p.skins.primary;
+      if (room.mode === 'gun-game') {
+        const tier = Math.max(0, Math.min(GUN_GAME_LADDER.length - 1, p.gunTier ?? 0));
+        p.gunTier = tier;
+        p.weaponId = GUN_GAME_LADDER[tier];
+        const slot = WEAPON_MAP.get(p.weaponId)?.slot ?? 'primary';
+        p.skinId = p.skins[slot];
+      } else {
+        p.weaponId = p.loadout.primary;
+        p.skinId = p.skins.primary;
+      }
     }
   }
 
@@ -368,7 +468,7 @@ export class BlockfrontServer extends DurableObject<Env> {
     isPrivate: boolean,
     settingsOverride?: Partial<LobbySettings>
   ): ServerRoom {
-    const roomCode = this.genRoomCode();
+    const roomCode = this.genCode(this.rooms);
     const mapOptions = pickMapVoteOptions(mode, 3);
     const settings: LobbySettings = {
       ...defaultSettingsForMode(mode),
@@ -399,6 +499,9 @@ export class BlockfrontServer extends DurableObject<Env> {
       roundReason: '',
       killFeed: [],
       projectiles: [],
+      kothHill: mode === 'koth' ? createInitialKothHill(arena.id) : null,
+      kothAccumBlue: 0,
+      kothAccumRed: 0,
       lastTickAt: Date.now(),
       lastSnapshotAt: 0,
       rewardsSent: false,
@@ -418,7 +521,7 @@ export class BlockfrontServer extends DurableObject<Env> {
 
     let team: TeamId = forcedTeam ?? 'blue';
     if (!forcedTeam) {
-      if (room.mode === 'ffa') {
+      if (room.mode === 'ffa' || room.mode === 'gun-game') {
         team = 'ffa';
       } else {
         let blueCount = 0;
@@ -432,7 +535,8 @@ export class BlockfrontServer extends DurableObject<Env> {
     }
 
     const arena = getArenaById(room.mapId);
-    const sp = team === 'red' ? arena.spawnsRed[0] : arena.spawnsBlue[0];
+    const sp = team === 'ffa' ? arena.spawnsFfa[0] : team === 'red' ? arena.spawnsRed[0] : arena.spawnsBlue[0];
+    const initWeapon = room.mode === 'gun-game' ? GUN_GAME_LADDER[0] : client.loadout.primary;
 
     const player: InternalPlayer = {
       id: client.playerId,
@@ -448,7 +552,7 @@ export class BlockfrontServer extends DurableObject<Env> {
       alive: true,
       crouching: false,
       sliding: false,
-      weaponId: client.loadout.primary,
+      weaponId: initWeapon,
       skinId: client.skins.primary,
       loadout: sanitizeLoadout(client.loadout),
       skins: { ...DEFAULT_SKINS, ...client.skins },
@@ -459,6 +563,9 @@ export class BlockfrontServer extends DurableObject<Env> {
       deaths: 0,
       damage: 0,
       headshots: 0,
+      gunTier: room.mode === 'gun-game' ? 0 : undefined,
+      mmr: client.mmr,
+      prestige: client.prestige,
       lastFireAt: {},
       disconnectedAt: null,
       respawnAt: null,
@@ -508,7 +615,7 @@ export class BlockfrontServer extends DurableObject<Env> {
     this.ensureTickLoop();
   }
 
-  private tryMatchmake(mode: Exclude<GameMode, 'practice' | 'custom'>): void {
+  private tryMatchmake(mode: QueueMode): void {
     const q = this.queues[mode];
     const needed = QUEUE_REQUIRED[mode];
     for (let i = q.length - 1; i >= 0; i--) {
@@ -516,6 +623,10 @@ export class BlockfrontServer extends DurableObject<Env> {
       if (!c || c.ws.readyState !== WS_OPEN) {
         q.splice(i, 1);
       }
+    }
+
+    if ((mode === 'ranked-1v1' || mode === 'ranked-2v2') && q.length >= needed) {
+      q.sort((a, b) => (this.clientsByPlayerId.get(a)?.mmr ?? 1000) - (this.clientsByPlayerId.get(b)?.mmr ?? 1000));
     }
 
     while (q.length >= needed) {
@@ -527,7 +638,7 @@ export class BlockfrontServer extends DurableObject<Env> {
 
       const room = this.createRoom(mode, matched[0], false);
       for (let i = 1; i < matched.length; i++) {
-        const team: TeamId = mode === 'ffa' ? 'ffa' : i % 2 === 1 ? 'red' : 'blue';
+        const team: TeamId = mode === 'ffa' || mode === 'gun-game' ? 'ffa' : i % 2 === 1 ? 'red' : 'blue';
         this.addClientToRoom(room, matched[i], team);
       }
       this.broadcastRoom(room, { type: 'room:snapshot', room: this.roomToSnapshot(room) });
@@ -570,16 +681,23 @@ export class BlockfrontServer extends DurableObject<Env> {
   }
 
   private fillBotsIfNeeded(room: ServerRoom): void {
-    if (!room.settings.botFill || room.mode === 'ffa') return;
-    const desiredPerTeam = room.mode === '1v1' ? 1 : 2;
+    if (!room.settings.botFill) return;
+    const botNames = ['Unit-Vex', 'Unit-Koda', 'Unit-Nox', 'Unit-Pyre'];
+    let bi = 0;
+    if (room.mode === 'ffa' || room.mode === 'gun-game') {
+      while (room.players.size < 4) {
+        const id = `bot-f-${room.players.size}-${Date.now()}`;
+        room.players.set(id, this.makeBotPlayer(id, botNames[bi++ % botNames.length], 'ffa'));
+      }
+      return;
+    }
+    const desiredPerTeam = room.mode === '1v1' || room.mode === 'ranked-1v1' ? 1 : 2;
     let blueCount = 0;
     let redCount = 0;
     for (const p of room.players.values()) {
       if (p.team === 'blue') blueCount++;
       if (p.team === 'red') redCount++;
     }
-    const botNames = ['Unit-Vex', 'Unit-Koda', 'Unit-Nox', 'Unit-Pyre'];
-    let bi = 0;
     while (blueCount < desiredPerTeam) {
       const id = `bot-b-${blueCount}-${Date.now()}`;
       room.players.set(id, this.makeBotPlayer(id, botNames[bi++ % botNames.length], 'blue'));
@@ -612,9 +730,16 @@ export class BlockfrontServer extends DurableObject<Env> {
       room.mapId = bestId;
     }
     room.suddenDeathRadius = getArenaById(room.mapId).suddenDeathRadius;
+    if (room.mode === 'koth') {
+      room.kothHill = createInitialKothHill(room.mapId);
+    }
   }
 
   private startWeaponPick(room: ServerRoom): void {
+    if (room.mode === 'gun-game') {
+      this.startCountdown(room);
+      return;
+    }
     room.phase = 'weapon-pick';
     room.phaseEndsAt = Date.now() + WEAPON_PICK_DURATION_MS;
     room.timeRemainingSec = WEAPON_PICK_DURATION_MS / 1000;
@@ -644,10 +769,12 @@ export class BlockfrontServer extends DurableObject<Env> {
     damage: number,
     headshot: boolean,
     weaponName: string,
-    hitPoint: [number, number, number]
+    hitPoint: [number, number, number],
+    isMeleeKillCheck = false
   ): void {
     if (!target.alive || (room.phase !== 'playing' && room.phase !== 'sudden-death')) return;
-    if (room.mode !== 'ffa' && attacker.team === target.team && attacker.id !== target.id) return;
+    const isFfa = room.mode === 'ffa' || room.mode === 'gun-game';
+    if (!isFfa && attacker.team === target.team && attacker.id !== target.id) return;
 
     const actualDmg = Math.min(target.hp, Math.max(1, Math.round(damage)));
     target.hp -= actualDmg;
@@ -679,7 +806,25 @@ export class BlockfrontServer extends DurableObject<Env> {
       if (room.killFeed.length > 8) room.killFeed.shift();
       this.broadcastRoom(room, { type: 'combat:kill', event: evt });
 
-      if (room.mode === 'tdm' || room.mode === 'ffa') {
+      if (room.mode === 'gun-game') {
+        if (attacker.id !== target.id) {
+          if (isMeleeKillCheck && (attacker.gunTier ?? 0) < GUN_GAME_LADDER.length - 1) {
+            target.gunTier = Math.max(0, (target.gunTier ?? 0) - 1);
+            target.weaponId = GUN_GAME_LADDER[target.gunTier];
+          }
+          const nextTier = (attacker.gunTier ?? 0) + 1;
+          if (nextTier >= GUN_GAME_LADDER.length) {
+            attacker.gunTier = GUN_GAME_LADDER.length;
+            this.finishMatch(room, 'ffa', attacker.id, `${attacker.callsign} completed all 12 Gun Game weapons!`);
+            return;
+          }
+          attacker.gunTier = nextTier;
+          attacker.weaponId = GUN_GAME_LADDER[nextTier];
+          const nextSlot = WEAPON_MAP.get(attacker.weaponId)?.slot ?? 'primary';
+          attacker.skinId = attacker.skins[nextSlot];
+        }
+        target.respawnAt = Date.now() + 2000;
+      } else if (room.mode === 'tdm' || room.mode === 'ffa' || room.mode === 'koth') {
         if (room.mode === 'tdm' && attacker.id !== target.id) {
           if (attacker.team === 'blue') room.scoreBlue++;
           else room.scoreRed++;
@@ -693,7 +838,7 @@ export class BlockfrontServer extends DurableObject<Env> {
             return;
           }
         }
-        target.respawnAt = Date.now() + 2600;
+        target.respawnAt = Date.now() + 2400;
       } else {
         this.checkRoundWin(room);
       }
@@ -751,17 +896,39 @@ export class BlockfrontServer extends DurableObject<Env> {
     room.phase = 'match-end';
     room.phaseEndsAt = Date.now() + 60_000;
 
+    const isRanked = room.mode === 'ranked-1v1' || room.mode === 'ranked-2v2';
+    const bluePlayers = Array.from(room.players.values()).filter((pl) => pl.team === 'blue');
+    const redPlayers = Array.from(room.players.values()).filter((pl) => pl.team === 'red');
+    const avgBlueMmr = bluePlayers.length > 0 ? bluePlayers.reduce((s, p) => s + (p.mmr ?? 1000), 0) / bluePlayers.length : 1000;
+    const avgRedMmr = redPlayers.length > 0 ? redPlayers.reduce((s, p) => s + (p.mmr ?? 1000), 0) / redPlayers.length : 1000;
+
     if (!room.rewardsSent) {
       room.rewardsSent = true;
       for (const p of room.players.values()) {
         if (p.isBot || !p.connected) continue;
         let result: 'win' | 'loss' | 'draw' = 'draw';
-        if (room.mode === 'ffa') result = winnerPlayerId === p.id ? 'win' : 'loss';
-        else if (winnerTeam !== 'draw') result = p.team === winnerTeam ? 'win' : 'loss';
+        if (room.mode === 'ffa' || room.mode === 'gun-game') {
+          result = winnerPlayerId === p.id ? 'win' : 'loss';
+        } else if (winnerTeam !== 'draw') {
+          result = p.team === winnerTeam ? 'win' : 'loss';
+        }
 
         const { xpEarned, keysEarned } = calculateMatchRewards(room.mode, result, p.kills, p.headshots, p.damage);
-        const scoreFor = room.mode === 'ffa' ? p.kills : p.team === 'blue' ? room.scoreBlue : room.scoreRed;
-        const scoreAgainst = room.mode === 'ffa' ? room.settings.scoreLimit : p.team === 'blue' ? room.scoreRed : room.scoreBlue;
+        const scoreFor = room.mode === 'ffa' ? p.kills : room.mode === 'gun-game' ? (p.gunTier ?? p.kills) : p.team === 'blue' ? room.scoreBlue : room.scoreRed;
+        const scoreAgainst = room.mode === 'ffa' || room.mode === 'gun-game' ? room.settings.scoreLimit : p.team === 'blue' ? room.scoreRed : room.scoreBlue;
+
+        let mmrDelta: number | undefined;
+        let newMmr: number | undefined;
+        if (isRanked) {
+          const curMmr = p.mmr ?? 1000;
+          const oppMmr = p.team === 'blue' ? avgRedMmr : avgBlueMmr;
+          mmrDelta = computeRankedDelta(curMmr, oppMmr, result, p.kills, p.headshots);
+          newMmr = Math.max(0, curMmr + mmrDelta);
+          p.mmr = newMmr;
+          const c = this.clientsByPlayerId.get(p.id);
+          if (c) c.mmr = newMmr;
+        }
+
         this.sendToPlayer(p.id, {
           type: 'match:reward',
           result,
@@ -775,6 +942,8 @@ export class BlockfrontServer extends DurableObject<Env> {
           keysEarned,
           mapId: room.mapId,
           mode: room.mode,
+          mmrDelta,
+          newMmr,
         });
       }
     }
@@ -808,7 +977,7 @@ export class BlockfrontServer extends DurableObject<Env> {
 
       const falloff = 1 - dist / radius;
       const isSelf = target.id === proj.ownerId;
-      const isEnemy = room.mode === 'ffa' || (owner && target.team !== owner.team);
+      const isEnemy = room.mode === 'ffa' || room.mode === 'gun-game' || (owner && target.team !== owner.team);
 
       if (weapon.category === 'flash' && isEnemy) {
         this.sendToPlayer(target.id, {
@@ -843,13 +1012,15 @@ export class BlockfrontServer extends DurableObject<Env> {
     const moveSpeed = diff === 'veteran' ? 6.2 : diff === 'skilled' ? 4.8 : 3.6;
     const accuracySpread = diff === 'veteran' ? 0.05 : diff === 'skilled' ? 0.1 : 0.17;
     const fireInterval = diff === 'veteran' ? 0.24 : diff === 'skilled' ? 0.42 : 0.7;
+    const isFfa = room.mode === 'ffa' || room.mode === 'gun-game';
 
     for (const bot of room.players.values()) {
       if (!bot.isBot || !bot.alive) continue;
       let target: InternalPlayer | null = null;
       let bestDist = Infinity;
       for (const p of room.players.values()) {
-        if (!p.alive || p.team === bot.team) continue;
+        if (!p.alive || p.id === bot.id) continue;
+        if (!isFfa && p.team === bot.team) continue;
         const d = Math.hypot(p.x - bot.x, p.z - bot.z);
         if (d < bestDist) {
           bestDist = d;
@@ -858,9 +1029,21 @@ export class BlockfrontServer extends DurableObject<Env> {
       }
       if (!target) continue;
 
+      let moveTargetX = target.x;
+      let moveTargetZ = target.z;
+      let movingToHill = false;
+      if (room.mode === 'koth' && room.kothHill && bestDist > 16) {
+        moveTargetX = room.kothHill.x;
+        moveTargetZ = room.kothHill.z;
+        movingToHill = true;
+      }
+
       const dx = target.x - bot.x;
       const dz = target.z - bot.z;
       const dist = Math.hypot(dx, dz) || 1;
+      const mdx = moveTargetX - bot.x;
+      const mdz = moveTargetZ - bot.z;
+      const mdist = Math.hypot(mdx, mdz) || 1;
       bot.yaw = Math.atan2(-dx, -dz);
 
       bot.botStrafeTimer = (bot.botStrafeTimer ?? 1) - dt;
@@ -869,10 +1052,10 @@ export class BlockfrontServer extends DurableObject<Env> {
         bot.botStrafeDir = Math.random() > 0.5 ? 1 : -1;
       }
 
-      const forward = dist > 10 ? 0.75 : dist < 5 ? -0.5 : 0;
-      const strafe = (bot.botStrafeDir ?? 1) * 0.7;
-      const nx = (dx / dist) * forward + (-dz / dist) * strafe;
-      const nz = (dz / dist) * forward + (dx / dist) * strafe;
+      const forward = movingToHill ? (mdist > 2.5 ? 0.9 : 0) : dist > 10 ? 0.75 : dist < 5 ? -0.5 : 0;
+      const strafe = movingToHill ? 0.25 * (bot.botStrafeDir ?? 1) : (bot.botStrafeDir ?? 1) * 0.7;
+      const nx = (mdx / mdist) * forward + (-mdz / mdist) * strafe;
+      const nz = (mdz / mdist) * forward + (mdx / mdist) * strafe;
       bot.x = Math.max(-arena.halfW + 1, Math.min(arena.halfW - 1, bot.x + nx * moveSpeed * dt));
       bot.z = Math.max(-arena.halfD + 1, Math.min(arena.halfD - 1, bot.z + nz * moveSpeed * dt));
 
@@ -929,7 +1112,7 @@ export class BlockfrontServer extends DurableObject<Env> {
   private tickAllRooms(): void {
     const now = Date.now();
 
-    for (const mode of ['1v1', '2v2', 'tdm', 'ffa'] as const) {
+    for (const mode of QUEUE_MODES) {
       const q = this.queues[mode];
       const needed = QUEUE_REQUIRED[mode];
       for (let i = 0; i < q.length; i++) {
@@ -970,10 +1153,10 @@ export class BlockfrontServer extends DurableObject<Env> {
       } else if (room.phase === 'playing' || room.phase === 'sudden-death') {
         room.timeRemainingSec -= dt;
 
-        if (room.mode === 'tdm' || room.mode === 'ffa') {
+        if (room.mode === 'tdm' || room.mode === 'ffa' || room.mode === 'gun-game' || room.mode === 'koth') {
           for (const p of room.players.values()) {
             if (!p.alive && p.respawnAt && now >= p.respawnAt) {
-              const list = room.mode === 'ffa' ? arena.spawnsFfa : p.team === 'blue' ? arena.spawnsBlue : arena.spawnsRed;
+              const list = room.mode === 'ffa' || room.mode === 'gun-game' ? arena.spawnsFfa : p.team === 'blue' ? arena.spawnsBlue : arena.spawnsRed;
               const sp = list[Math.floor(Math.random() * list.length)];
               p.x = sp.x;
               p.y = sp.y;
@@ -987,9 +1170,61 @@ export class BlockfrontServer extends DurableObject<Env> {
           }
         }
 
+        if (room.mode === 'koth' && room.kothHill) {
+          const hills = getKothHillsForArena(room.mapId);
+          room.kothHill.rotatesInSec -= dt;
+          if (room.kothHill.rotatesInSec <= 0) {
+            const nextIdx = (room.kothHill.index + 1) % hills.length;
+            const nh = hills[nextIdx];
+            room.kothHill = {
+              x: nh.x,
+              y: nh.y,
+              z: nh.z,
+              radius: nh.radius,
+              owner: 'neutral',
+              contested: false,
+              rotatesInSec: 45,
+              index: nextIdx,
+            };
+          }
+          let blueIn = 0;
+          let redIn = 0;
+          for (const p of room.players.values()) {
+            if (!p.alive) continue;
+            const dist = Math.hypot(p.x - room.kothHill.x, p.z - room.kothHill.z);
+            if (dist <= room.kothHill.radius && Math.abs(p.y - room.kothHill.y) < 3.5) {
+              if (p.team === 'blue') blueIn++;
+              else if (p.team === 'red') redIn++;
+            }
+          }
+          room.kothHill.contested = blueIn > 0 && redIn > 0;
+          room.kothHill.owner = room.kothHill.contested ? 'neutral' : blueIn > 0 ? 'blue' : redIn > 0 ? 'red' : 'neutral';
+          if (room.kothHill.owner === 'blue') {
+            room.kothAccumBlue += dt * (blueIn > 1 ? 1.5 : 1);
+            while (room.kothAccumBlue >= 1) {
+              room.scoreBlue++;
+              room.kothAccumBlue -= 1;
+            }
+          } else if (room.kothHill.owner === 'red') {
+            room.kothAccumRed += dt * (redIn > 1 ? 1.5 : 1);
+            while (room.kothAccumRed >= 1) {
+              room.scoreRed++;
+              room.kothAccumRed -= 1;
+            }
+          }
+          if (room.scoreBlue >= room.settings.scoreLimit || room.scoreRed >= room.settings.scoreLimit) {
+            this.finishMatch(room, room.scoreBlue >= room.scoreRed ? 'blue' : 'red', null, 'Hill control limit reached');
+          }
+        }
+
         if (room.timeRemainingSec <= 0) {
-          if (room.mode === 'tdm' || room.mode === 'ffa') {
-            this.finishMatch(room, room.scoreBlue >= room.scoreRed ? 'blue' : 'red', null, 'Match timer ended');
+          if (room.mode === 'tdm' || room.mode === 'ffa' || room.mode === 'gun-game' || room.mode === 'koth') {
+            if (room.mode === 'gun-game' || room.mode === 'ffa') {
+              const top = Array.from(room.players.values()).sort((a, b) => (b.gunTier ?? b.kills) - (a.gunTier ?? a.kills) || b.kills - a.kills)[0];
+              this.finishMatch(room, 'ffa', top?.id ?? null, 'Match timer ended');
+            } else {
+              this.finishMatch(room, room.scoreBlue === room.scoreRed ? 'draw' : room.scoreBlue > room.scoreRed ? 'blue' : 'red', null, 'Match timer ended');
+            }
           } else if (room.phase === 'playing') {
             room.phase = 'sudden-death';
             room.timeRemainingSec = 15;
@@ -1111,8 +1346,11 @@ export class BlockfrontServer extends DurableObject<Env> {
         callsign: cleanName,
         loadout: cleanLoadout,
         skins: cleanSkins,
+        mmr: msg.mmr ?? 1000,
+        prestige: msg.prestige ?? 0,
         reconnectToken,
         roomCode: activeRoomCode ?? null,
+        partyCode: existing?.partyCode ?? null,
         queueMode: null,
         queuedAt: 0,
       };
@@ -1126,6 +1364,11 @@ export class BlockfrontServer extends DurableObject<Env> {
         reconnectToken,
         activeRoomCode,
       });
+
+      if (client.partyCode) {
+        const pty = this.parties.get(client.partyCode);
+        if (pty) this.sendJson(ws, { type: 'party:snapshot', party: this.partyToState(pty) });
+      }
 
       if (activeRoomCode) {
         const room = this.rooms.get(activeRoomCode);
@@ -1245,6 +1488,138 @@ export class BlockfrontServer extends DurableObject<Env> {
         }
         break;
       }
+      case 'party:create': {
+        if (client.partyCode) {
+          const cur = this.parties.get(client.partyCode);
+          if (cur) {
+            this.sendJson(ws, { type: 'party:snapshot', party: this.partyToState(cur) });
+            break;
+          }
+        }
+        const partyCode = this.genCode(this.parties);
+        const party: InternalParty = {
+          partyCode,
+          leaderId: client.playerId,
+          members: new Map([[client.playerId, { id: client.playerId, callsign: client.callsign, ready: true, mmr: client.mmr, prestige: client.prestige }]]),
+        };
+        this.parties.set(partyCode, party);
+        client.partyCode = partyCode;
+        this.broadcastParty(party);
+        break;
+      }
+      case 'party:join': {
+        const code = msg.partyCode.toUpperCase().trim();
+        const party = this.parties.get(code);
+        if (!party) {
+          this.sendJson(ws, { type: 'error', message: `Party ${code} was not found.` });
+          return;
+        }
+        if (party.members.size >= 4) {
+          this.sendJson(ws, { type: 'error', message: 'That party is full (max 4).' });
+          return;
+        }
+        if (client.partyCode && client.partyCode !== code) this.removePlayerFromParty(client.playerId);
+        party.members.set(client.playerId, { id: client.playerId, callsign: client.callsign, ready: true, mmr: client.mmr, prestige: client.prestige });
+        client.partyCode = code;
+        this.broadcastParty(party);
+        break;
+      }
+      case 'party:leave': {
+        this.removePlayerFromParty(client.playerId);
+        break;
+      }
+      case 'party:ready': {
+        const party = client.partyCode ? this.parties.get(client.partyCode) : undefined;
+        const m = party?.members.get(client.playerId);
+        if (party && m) {
+          m.ready = msg.ready;
+          this.broadcastParty(party);
+        }
+        break;
+      }
+      case 'party:inviteFriend': {
+        if (!client.partyCode) {
+          const partyCode = this.genCode(this.parties);
+          const party: InternalParty = {
+            partyCode,
+            leaderId: client.playerId,
+            members: new Map([[client.playerId, { id: client.playerId, callsign: client.callsign, ready: true, mmr: client.mmr, prestige: client.prestige }]]),
+          };
+          this.parties.set(partyCode, party);
+          client.partyCode = partyCode;
+          this.broadcastParty(party);
+        }
+        const target = this.clientsByPlayerId.get(msg.targetPlayerId);
+        if (!target) {
+          this.sendJson(ws, { type: 'error', message: 'Friend is currently offline.' });
+          return;
+        }
+        this.sendJson(target.ws, {
+          type: 'party:inviteReceived',
+          partyCode: client.partyCode,
+          fromId: client.playerId,
+          fromCallsign: client.callsign,
+        });
+        break;
+      }
+      case 'party:kick': {
+        const party = client.partyCode ? this.parties.get(client.partyCode) : undefined;
+        if (party && party.leaderId === client.playerId && msg.targetPlayerId !== client.playerId) {
+          this.removePlayerFromParty(msg.targetPlayerId);
+        }
+        break;
+      }
+      case 'party:queue': {
+        const party = client.partyCode ? this.parties.get(client.partyCode) : undefined;
+        if (!party || party.leaderId !== client.playerId) return;
+        const members = Array.from(party.members.keys())
+          .map((id) => this.clientsByPlayerId.get(id))
+          .filter((c): c is ConnectedClient => Boolean(c));
+        for (const mc of members) {
+          this.removePlayerFromRoom(mc.playerId);
+          this.leaveQueue(mc);
+          mc.queueMode = msg.mode;
+          mc.queuedAt = Date.now();
+          this.queues[msg.mode].push(mc.playerId);
+          this.sendJson(mc.ws, {
+            type: 'queue:status',
+            mode: msg.mode,
+            position: this.queues[msg.mode].length,
+            needed: QUEUE_REQUIRED[msg.mode],
+            elapsedSec: 0,
+          });
+        }
+        this.tryMatchmake(msg.mode);
+        this.ensureTickLoop();
+        break;
+      }
+      case 'party:createCustom': {
+        const party = client.partyCode ? this.parties.get(client.partyCode) : undefined;
+        const room = this.createRoom(msg.mode, client, true);
+        if (party) {
+          for (const id of party.members.keys()) {
+            if (id === client.playerId) continue;
+            const mc = this.clientsByPlayerId.get(id);
+            if (mc) this.addClientToRoom(room, mc);
+          }
+        }
+        break;
+      }
+      case 'friends:checkOnline': {
+        const online: Record<string, 'online' | 'in-lobby' | 'in-match'> = {};
+        for (const id of msg.ids) {
+          const c = this.clientsByPlayerId.get(id);
+          if (!c) continue;
+          if (c.roomCode) {
+            const r = this.rooms.get(c.roomCode);
+            online[id] = r && r.phase !== 'lobby' ? 'in-match' : 'in-lobby';
+          } else {
+            online[id] = 'online';
+          }
+        }
+        this.sendJson(ws, { type: 'friends:onlineList', online });
+        break;
+      }
       case 'lobby:start': {
         const room = client.roomCode ? this.rooms.get(client.roomCode) : undefined;
         if (!room || room.hostId !== client.playerId || room.phase !== 'lobby') return;
@@ -1272,7 +1647,7 @@ export class BlockfrontServer extends DurableObject<Env> {
         p.pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, msg.pitch));
         p.crouching = msg.crouching;
         p.sliding = msg.sliding;
-        if (WEAPON_MAP.has(msg.weaponId)) {
+        if (room.mode !== 'gun-game' && WEAPON_MAP.has(msg.weaponId)) {
           p.weaponId = msg.weaponId;
           p.skinId = p.skins[WEAPON_MAP.get(msg.weaponId)!.slot];
         }
@@ -1344,7 +1719,7 @@ export class BlockfrontServer extends DurableObject<Env> {
 
           for (const target of room.players.values()) {
             if (!target.alive || target.id === shooter.id) continue;
-            if (room.mode !== 'ffa' && target.team === shooter.team) continue;
+            if (room.mode !== 'ffa' && room.mode !== 'gun-game' && target.team === shooter.team) continue;
             const hit = raycastPlayerHitbox(ox, oy, oz, ndx, ndy, ndz, target.x, target.y, target.z, target.crouching, bestDist);
             if (hit && hit.dist < bestDist) {
               bestDist = hit.dist;
@@ -1389,14 +1764,14 @@ export class BlockfrontServer extends DurableObject<Env> {
 
         for (const target of room.players.values()) {
           if (!target.alive || target.id === shooter.id) continue;
-          if (room.mode !== 'ffa' && target.team === shooter.team) continue;
+          if (room.mode !== 'ffa' && room.mode !== 'gun-game' && target.team === shooter.team) continue;
           const tx = target.x - shooter.x;
           const tz = target.z - shooter.z;
           const d = Math.hypot(tx, tz);
           if (d <= mRange) {
             const dot = d > 0.01 ? (tx * ndx + tz * ndz) / d : 1;
             if (dot > 0.25) {
-              this.applyDamage(room, shooter, target, weapon.damage, false, weapon.name, [target.x, target.y + 1.2, target.z]);
+              this.applyDamage(room, shooter, target, weapon.damage, false, weapon.name, [target.x, target.y + 1.2, target.z], true);
             }
           }
         }
@@ -1456,6 +1831,15 @@ export class BlockfrontServer extends DurableObject<Env> {
           p.deaths = 0;
           p.damage = 0;
           p.headshots = 0;
+          if (room.mode === 'gun-game') {
+            p.gunTier = 0;
+            p.weaponId = GUN_GAME_LADDER[0];
+          }
+        }
+        if (room.mode === 'koth') {
+          room.kothHill = createInitialKothHill(room.mapId);
+          room.kothAccumBlue = 0;
+          room.kothAccumRed = 0;
         }
         room.phase = 'voting';
         room.mapOptions = pickMapVoteOptions(room.mode, 3);
@@ -1472,6 +1856,7 @@ export class BlockfrontServer extends DurableObject<Env> {
     if (!client) return;
     this.clientsByWs.delete(ws);
     this.leaveQueue(client);
+    this.removePlayerFromParty(client.playerId);
     if (client.roomCode) {
       const room = this.rooms.get(client.roomCode);
       const p = room?.players.get(client.playerId);
@@ -1497,12 +1882,7 @@ export class BlockfrontServer extends DurableObject<Env> {
       return Response.json({
         onlinePlayers: this.clientsByPlayerId.size,
         activeRooms: this.rooms.size,
-        queues: {
-          '1v1': this.queues['1v1'].length,
-          '2v2': this.queues['2v2'].length,
-          tdm: this.queues.tdm.length,
-          ffa: this.queues.ffa.length,
-        },
+        queues: Object.fromEntries(QUEUE_MODES.map((m) => [m, this.queues[m].length])),
       });
     }
 

@@ -43,7 +43,17 @@ export type WeaponCategory =
   | 'medkit'
   | 'war-horn';
 
-export type GameMode = '1v1' | '2v2' | 'practice' | 'tdm' | 'ffa' | 'custom';
+export type GameMode =
+  | '1v1'
+  | '2v2'
+  | 'ranked-1v1'
+  | 'ranked-2v2'
+  | 'practice'
+  | 'tdm'
+  | 'ffa'
+  | 'gun-game'
+  | 'koth'
+  | 'custom';
 export type BotDifficulty = 'rookie' | 'skilled' | 'veteran';
 export type TeamId = 'blue' | 'red' | 'ffa';
 
@@ -113,6 +123,7 @@ export interface SkinSpec {
   unlockNote: string;
   rarity?: SkinRarity;
   battlePassExclusive?: boolean;
+  masteryExclusive?: boolean;
 }
 
 export interface CharacterSkinSpec {
@@ -298,12 +309,25 @@ export interface BattlePassState {
   weeklyMissions: WeeklyMission[];
 }
 
+export interface WeaponMasteryEntry {
+  kills: number;
+  headshots: number;
+  damage: number;
+  xp: number;
+}
+
 export interface PlayerProfile {
   uid: string;
   callsign: string;
   level: number;
   xp: number;
   keys: number;
+  prestige?: number;
+  mmr?: number;
+  rankedWins?: number;
+  rankedMatches?: number;
+  rankedPeakMmr?: number;
+  weaponMastery?: Record<string, WeaponMasteryEntry>;
   loadout: LoadoutSelection;
   skins: SkinSelection;
   unlockedWeapons: string[];
@@ -328,6 +352,44 @@ export interface PlayerSettings {
   crosshairColor: string;
   invertY: boolean;
   showDamageNumbers: boolean;
+  touchControls?: 'auto' | 'on' | 'off';
+  autoFire?: boolean;
+  aimAssist?: 'auto' | 'on' | 'off';
+}
+
+export interface LeaderboardEntry {
+  uid: string;
+  callsign: string;
+  mmr: number;
+  rankTier: string;
+  prestige: number;
+  level: number;
+  wins: number;
+  eliminations: number;
+  winStreak: number;
+}
+
+export interface FriendRelation {
+  id: string;
+  users: string[];
+  profiles: Record<string, string>;
+  requesterId: string;
+  addresseeId: string;
+  status: 'pending' | 'accepted';
+}
+
+export interface PartyMember {
+  id: string;
+  callsign: string;
+  ready: boolean;
+  mmr: number;
+  prestige: number;
+}
+
+export interface PartyState {
+  partyCode: string;
+  leaderId: string;
+  members: PartyMember[];
 }
 
 export interface MatchRecord {
@@ -374,6 +436,20 @@ export interface NetPlayerState {
   deaths: number;
   damage: number;
   headshots: number;
+  gunTier?: number;
+  mmr?: number;
+  prestige?: number;
+}
+
+export interface KothHillState {
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  owner: TeamId | 'neutral';
+  contested: boolean;
+  rotatesInSec: number;
+  index: number;
 }
 
 export interface LobbySettings {
@@ -436,8 +512,11 @@ export interface RoomSnapshot {
   bannedWeapons: string[];
   killFeed: KillFeedEvent[];
   projectiles: ActiveProjectile[];
+  kothHill?: KothHillState | null;
   serverTime: number;
 }
+
+export type QueueMode = '1v1' | '2v2' | 'ranked-1v1' | 'ranked-2v2' | 'tdm' | 'ffa' | 'gun-game' | 'koth';
 
 export type ClientMessage =
   | {
@@ -446,9 +525,11 @@ export type ClientMessage =
       callsign: string;
       loadout: LoadoutSelection;
       skins: SkinSelection;
+      mmr?: number;
+      prestige?: number;
       reconnectToken?: string;
     }
-  | { type: 'queue:join'; mode: Exclude<GameMode, 'practice' | 'custom'> }
+  | { type: 'queue:join'; mode: QueueMode }
   | { type: 'queue:leave' }
   | { type: 'lobby:create'; mode: GameMode; settings?: Partial<LobbySettings> }
   | { type: 'lobby:join'; roomCode: string }
@@ -459,6 +540,15 @@ export type ClientMessage =
   | { type: 'lobby:voteMap'; mapId: string }
   | { type: 'lobby:start' }
   | { type: 'lobby:loadout'; loadout: LoadoutSelection; skins: SkinSelection }
+  | { type: 'party:create' }
+  | { type: 'party:join'; partyCode: string }
+  | { type: 'party:leave' }
+  | { type: 'party:ready'; ready: boolean }
+  | { type: 'party:inviteFriend'; targetPlayerId: string }
+  | { type: 'party:kick'; targetPlayerId: string }
+  | { type: 'party:queue'; mode: QueueMode }
+  | { type: 'party:createCustom'; mode: GameMode }
+  | { type: 'friends:checkOnline'; ids: string[] }
   | { type: 'combat:move'; x: number; y: number; z: number; yaw: number; pitch: number; crouching: boolean; sliding: boolean; weaponId: string }
   | { type: 'combat:fire'; origin: [number, number, number]; dir: [number, number, number]; slot: WeaponSlot; weaponId: string; ads: boolean }
   | { type: 'combat:melee'; origin: [number, number, number]; dir: [number, number, number]; weaponId: string }
@@ -471,11 +561,14 @@ export type ServerMessage =
   | { type: 'queue:status'; mode: string | null; position: number; needed: number; elapsedSec: number }
   | { type: 'room:snapshot'; room: RoomSnapshot }
   | { type: 'room:closed'; reason: string }
+  | { type: 'party:snapshot'; party: PartyState | null }
+  | { type: 'party:inviteReceived'; partyCode: string; fromId: string; fromCallsign: string }
+  | { type: 'friends:onlineList'; online: Record<string, 'online' | 'in-lobby' | 'in-match'> }
   | { type: 'combat:shot'; shooterId: string; origin: [number, number, number]; endPoints: [number, number, number][]; weaponId: string }
   | { type: 'combat:hit'; shooterId: string; targetId: string; damage: number; headshot: boolean; remainingHp: number; fatal: boolean; hitPoint: [number, number, number] }
   | { type: 'combat:explosion'; id: string; weaponId: string; x: number; y: number; z: number; radius: number; ownerId: string }
   | { type: 'combat:blind'; durationMs: number }
   | { type: 'combat:impulse'; vx: number; vy: number; vz: number }
   | { type: 'combat:kill'; event: KillFeedEvent }
-  | { type: 'match:reward'; result: 'win' | 'loss' | 'draw'; scoreFor: number; scoreAgainst: number; eliminations: number; deaths: number; headshots: number; damage: number; xpEarned: number; keysEarned: number; mapId: string; mode: GameMode }
+  | { type: 'match:reward'; result: 'win' | 'loss' | 'draw'; scoreFor: number; scoreAgainst: number; eliminations: number; deaths: number; headshots: number; damage: number; xpEarned: number; keysEarned: number; mapId: string; mode: GameMode; mmrDelta?: number; newMmr?: number }
   | { type: 'error'; message: string };

@@ -2,7 +2,7 @@
   "entities": {
     "PlayerProfile": {
       "title": "PlayerProfile",
-      "description": "Public Blockfront player profile, progression, loadout, unlocked items, stats, and daily challenges.",
+      "description": "Public Blockfront player profile, progression, loadout, unlocked items, ranked stats, weapon mastery, and daily challenges.",
       "type": "object",
       "properties": {
         "uid": {
@@ -30,6 +30,30 @@
           "type": "integer",
           "description": "Earned Block Keys currency balance."
         },
+        "prestige": {
+          "type": "integer",
+          "description": "Player prestige rank (0-10)."
+        },
+        "mmr": {
+          "type": "integer",
+          "description": "Current Ranked MMR rating."
+        },
+        "rankedWins": {
+          "type": "integer",
+          "description": "Total Ranked wins."
+        },
+        "rankedMatches": {
+          "type": "integer",
+          "description": "Total Ranked matches played."
+        },
+        "rankedPeakMmr": {
+          "type": "integer",
+          "description": "Highest Ranked MMR achieved."
+        },
+        "weaponMastery": {
+          "type": "object",
+          "description": "Per-weapon mastery XP, kills, headshots, and damage map."
+        },
         "loadout": {
           "type": "object",
           "description": "Selected primary, secondary, melee, and utility weapon IDs."
@@ -44,7 +68,7 @@
         },
         "unlockedSkins": {
           "type": "array",
-          "description": "Bounded list of unlocked skin IDs (max 30)."
+          "description": "Bounded list of unlocked skin IDs (max 48)."
         },
         "equippedFinisher": {
           "type": "string",
@@ -111,7 +135,8 @@
           "maxLength": 64
         },
         "settings": {
-          "type": "object"
+          "type": "object",
+          "description": "Control sensitivity, FOV, audio, crosshair, touchControls, autoFire, and aimAssist preferences."
         },
         "createdAt": {
           "type": "string",
@@ -136,7 +161,7 @@
         },
         "mode": {
           "type": "string",
-          "enum": ["1v1", "2v2", "practice", "tdm", "ffa", "custom"]
+          "enum": ["1v1", "2v2", "ranked-1v1", "ranked-2v2", "practice", "tdm", "ffa", "gun-game", "koth", "custom"]
         },
         "mapId": {
           "type": "string",
@@ -168,12 +193,57 @@
         }
       },
       "required": ["uid", "mode", "mapId", "mapName", "result", "scoreFor", "scoreAgainst", "eliminations", "deaths", "headshots", "damage", "xpEarned", "keysEarned", "playedAt"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Public ranked leaderboard row indexed by MMR.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "callsign": { "type": "string", "maxLength": 20 },
+        "mmr": { "type": "integer" },
+        "rankTier": { "type": "string", "maxLength": 24 },
+        "prestige": { "type": "integer" },
+        "level": { "type": "integer" },
+        "wins": { "type": "integer" },
+        "eliminations": { "type": "integer" },
+        "winStreak": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "callsign", "mmr", "rankTier", "prestige", "level", "wins", "eliminations", "winStreak"]
+    },
+    "DirectoryEntry": {
+      "title": "DirectoryEntry",
+      "description": "Exact callsign lookup document mapping cleaned callsign key to player UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "callsign": { "type": "string", "maxLength": 20 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "callsign"]
+    },
+    "FriendRelation": {
+      "title": "FriendRelation",
+      "description": "Bidirectional friendship or pending request between two UIDs.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "users": { "type": "array" },
+        "profiles": { "type": "object" },
+        "requesterId": { "type": "string", "maxLength": 128 },
+        "addresseeId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "accepted"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "users", "profiles", "requesterId", "addresseeId", "status"]
     }
   },
   "firestore": {
     "/players/{userId}": {
       "schema": { "$ref": "#/entities/PlayerProfile" },
-      "description": "Public Blockfront player progression and loadout profiles."
+      "description": "Blockfront player progression, ranked MMR, mastery, and loadout profiles."
     },
     "/players/{userId}/private/account": {
       "schema": { "$ref": "#/entities/PrivateAccount" },
@@ -182,6 +252,18 @@
     "/players/{userId}/matches/{matchId}": {
       "schema": { "$ref": "#/entities/MatchRecord" },
       "description": "Player match history entries ordered by createdAt."
+    },
+    "/leaderboard/{userId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Global ranked MMR leaderboard readable by signed-in players."
+    },
+    "/directory/{callsignKey}": {
+      "schema": { "$ref": "#/entities/DirectoryEntry" },
+      "description": "Direct callsign-to-UID lookup for adding friends."
+    },
+    "/friendships/{edgeId}": {
+      "schema": { "$ref": "#/entities/FriendRelation" },
+      "description": "Friendships and pending requests scoped to the two participating players."
     }
   }
 }

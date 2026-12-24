@@ -79,7 +79,7 @@ const containerYard: ArenaSpec = {
   id: 'container-yard',
   name: 'Container Yard',
   sizeClass: 'compact',
-  supportedModes: ['1v1', '2v2', 'practice', 'custom'],
+  supportedModes: ['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'gun-game', 'koth', 'practice', 'custom'],
   tagline: 'Stacked cargo rooftop with vertical bridges and fast crossfire.',
   skyTop: '#3b82f6',
   skyHorizon: '#dbeafe',
@@ -173,7 +173,7 @@ const sunlitCourtyard: ArenaSpec = {
   id: 'sunlit-courtyard',
   name: 'Sunlit Courtyard',
   sizeClass: 'compact',
-  supportedModes: ['1v1', '2v2', 'practice', 'custom'],
+  supportedModes: ['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'gun-game', 'koth', 'practice', 'custom'],
   tagline: 'Crisp stone plaza with central pedestal and twin side balconies.',
   skyTop: '#2563eb',
   skyHorizon: '#fef3c7',
@@ -268,7 +268,7 @@ const metroStation: ArenaSpec = {
   id: 'metro-station',
   name: 'Metro Station',
   sizeClass: 'compact',
-  supportedModes: ['1v1', '2v2', 'practice', 'custom'],
+  supportedModes: ['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'gun-game', 'koth', 'practice', 'custom'],
   tagline: 'Clean tiled transit hall with train cars and rapid close-quarters fights.',
   skyTop: '#0f172a',
   skyHorizon: '#1e293b',
@@ -352,7 +352,7 @@ const desertOutpost: ArenaSpec = {
   id: 'desert-outpost',
   name: 'Desert Outpost',
   sizeClass: 'compact',
-  supportedModes: ['1v1', '2v2', 'practice', 'custom'],
+  supportedModes: ['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'gun-game', 'koth', 'practice', 'custom'],
   tagline: 'Sun-baked sandstone fort built for sniper duels and flanking arcs.',
   skyTop: '#0284c7',
   skyHorizon: '#fde68a',
@@ -433,7 +433,7 @@ const neonWarehouse: ArenaSpec = {
   id: 'neon-warehouse',
   name: 'Neon Warehouse',
   sizeClass: 'compact',
-  supportedModes: ['1v1', '2v2', 'practice', 'custom'],
+  supportedModes: ['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'gun-game', 'koth', 'practice', 'custom'],
   tagline: 'Industrial hangar with upper steel catwalks and bold amber/cobalt lighting.',
   skyTop: '#0f172a',
   skyHorizon: '#334155',
@@ -514,7 +514,7 @@ const docksideDistrict: ArenaSpec = {
   id: 'dockside-district',
   name: 'Dockside District',
   sizeClass: 'large',
-  supportedModes: ['tdm', 'ffa', 'custom', '2v2'],
+  supportedModes: ['tdm', 'ffa', 'gun-game', 'koth', 'custom', '2v2', 'ranked-2v2'],
   tagline: 'Sprawling cargo harbor with twin warehouses, crane deck, and shipping alleys.',
   skyTop: '#0369a1',
   skyHorizon: '#bae6fd',
@@ -604,7 +604,7 @@ const summitCompound: ArenaSpec = {
   id: 'summit-compound',
   name: 'Summit Compound',
   sizeClass: 'large',
-  supportedModes: ['tdm', 'ffa', 'custom', '2v2'],
+  supportedModes: ['tdm', 'ffa', 'gun-game', 'koth', 'custom', '2v2', 'ranked-2v2'],
   tagline: 'High-altitude tactical base with central radar court and sniper ridges.',
   skyTop: '#1d4ed8',
   skyHorizon: '#e0f2fe',
@@ -851,4 +851,16 @@ export function pickMapVoteOptions(mode: GameMode, count = 3): string[] {
     [pool[i], pool[j]] = [pool[j], pool[i]];
   }
   return pool.slice(0, Math.min(count, pool.length)).map((a) => a.id);
+}
+
+export function getKothHillsForArena(arenaId: string): { x: number; y: number; z: number; radius: number }[] {
+  const arena = getArenaById(arenaId);
+  const w = Math.max(8, arena.halfW * 0.42);
+  const d = Math.max(8, arena.halfD * 0.36);
+  const r = arena.sizeClass === 'large' ? 5.6 : 4.4;
+  return [
+    { x: 0, y: 0, z: 0, radius: r },
+    { x: -w, y: 0, z: -d * 0.25, radius: r },
+    { x: w, y: 0, z: d * 0.25, radius: r },
+  ];
 }

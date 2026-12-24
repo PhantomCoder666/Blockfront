@@ -1,4 +1,5 @@
 import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Crown, Link2, Trophy, Users } from 'lucide-react';
 import { AuthModal } from './components/AuthModal';
 import { BattlePassView } from './components/BattlePassView';
 import { CareerView } from './components/CareerView';
@@ -7,23 +8,32 @@ import { LoadoutArmory } from './components/LoadoutArmory';
 import { LobbyModal } from './components/LobbyModal';
 import { MapsView } from './components/MapsView';
 import { MatchHud } from './components/MatchHud';
+import { MobileTouchHud } from './components/MobileTouchHud';
 import { SettingsPanel } from './components/SettingsPanel';
 import { ShopView } from './components/ShopView';
+import { SocialDrawer } from './components/SocialDrawer';
 import { WeaponPickModal } from './components/WeaponPickModal';
 import { BlockfrontEngine, type HudState } from './game/engine';
 import {
+  acceptFriendRequest,
   loadAccountSettings,
+  loadFriendships,
+  loadGlobalLeaderboard,
   loadOrCreateProfile,
   loadRecentMatches,
+  lookupPlayerByCallsign,
+  removeFriendRelation,
   saveAccountSettings,
   saveMatchRecord,
   saveProfileToCloud,
+  sendFriendRequest,
   signOutAccount,
   subscribeAuth,
   testFirestoreConnection,
 } from './services/firebase';
 import { gameNetwork } from './services/network';
 import { ARENAS, getArenaById } from './shared/maps';
+import { applyWeaponMasteryUpdates, GUN_GAME_LADDER } from './shared/mastery';
 import {
   applyXpGain,
   createDefaultProfile,
@@ -32,6 +42,13 @@ import {
   todayKey,
   updateChallengesAfterMatch,
 } from './shared/progression';
+import {
+  computeRankedDelta,
+  formatPrestigeBadge,
+  getRankInfo,
+  MAX_PRESTIGE,
+  PRESTIGE_UNLOCK_LEVEL,
+} from './shared/ranked';
 import {
   BATTLE_PASS_TIERS,
   BP_MAX_XP,
@@ -47,12 +64,16 @@ import type {
   BattlePassReward,
   BotDifficulty,
   CaseSpec,
+  FriendRelation,
   GameMode,
   HubInteractPrompt,
+  LeaderboardEntry,
   LobbySettings,
   MatchRecord,
+  PartyState,
   PlayerProfile,
   PlayerSettings,
+  QueueMode,
   RoomSnapshot,
   ServerMessage,
   SkinSpec,
@@ -188,6 +209,12 @@ const INITIAL_HUD: HudState = {
   inspecting: false,
   rangeWeaponId: null,
   rangeWeaponName: null,
+  kothHill: null,
+  gunTier: 0,
+  gunMaxTier: GUN_GAME_LADDER.length,
+  killcam: null,
+  spectating: null,
+  weaponBreakdown: {},
   practiceResult: null,
 };
 
@@ -214,6 +241,30 @@ function BlockfrontApp() {
   const [practiceMapId, setPracticeMapId] = useState('container-yard');
   const [practiceDifficulty, setPracticeDifficulty] = useState<BotDifficulty>('skilled');
   const [practiceTeamSize, setPracticeTeamSize] = useState<1 | 2>(1);
+  const [practiceMode, setPracticeMode] = useState<'duel' | 'gun-game' | 'koth'>('duel');
+  const [customMode, setCustomMode] = useState<GameMode>('custom');
+
+  // Ranked leaderboard, social, party & deep-link state
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [friendships, setFriendships] = useState<FriendRelation[]>([]);
+  const [friendsOnline, setFriendsOnline] = useState<Record<string, 'online' | 'in-lobby' | 'in-match'>>({});
+  const [party, setParty] = useState<PartyState | null>(null);
+  const [partyInvite, setPartyInvite] = useState<{ partyCode: string; fromCallsign: string } | null>(null);
+  const [showSocialDrawer, setShowSocialDrawer] = useState(false);
+
+  // Mobile touch state
+  const [hasCoarsePointer, setHasCoarsePointer] = useState(() =>
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(pointer: coarse)')?.matches || navigator.maxTouchPoints > 0)
+  );
+  const [mobileMatchPaused, setMobileMatchPaused] = useState(false);
+  const [mobileHubMenuOpen, setMobileHubMenuOpen] = useState(false);
+  const [mobileScoreboard, setMobileScoreboard] = useState(false);
+
+  // Deep-link URL query parameters (?room=CODE, ?party=CODE)
+  const initialQuery = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const pendingRoomJoinRef = useRef<string | null>(initialQuery?.get('room')?.trim().toUpperCase() || null);
+  const pendingPartyJoinRef = useRef<string | null>(initialQuery?.get('party')?.trim().toUpperCase() || null);
 
   // Multiplayer state
   const [connStatus, setConnStatus] = useState<'connecting' | 'connected' | 'reconnecting' | 'disconnected'>('disconnected');
@@ -230,12 +281,41 @@ function BlockfrontApp() {
   profileRef.current = profile;
   const activeRoomRef = useRef<RoomSnapshot | null>(null);
   activeRoomRef.current = activeRoom;
+  const friendshipsRef = useRef<FriendRelation[]>(friendships);
+  friendshipsRef.current = friendships;
+
+  const touchActive =
+    settings.touchControls === 'on'
+      ? true
+      : settings.touchControls === 'off'
+      ? false
+      : hasCoarsePointer;
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => {
       setToast((cur) => (cur === msg ? '' : cur));
     }, 3200);
+  }, []);
+
+  const refreshLeaderboard = useCallback(async () => {
+    try {
+      const list = await loadGlobalLeaderboard(50);
+      setLeaderboard(list);
+      engineRef.current?.updateLeaderboardBoard(list);
+    } catch {
+      // ignore leaderboard fetch failures on guest/offline
+    }
+  }, []);
+
+  const refreshFriendships = useCallback(async (uid: string) => {
+    if (!uid || profileRef.current.isGuest) return;
+    try {
+      const list = await loadFriendships(uid);
+      setFriendships(list);
+    } catch {
+      // ignore transient error
+    }
   }, []);
 
   const persistProfile = useCallback((next: PlayerProfile) => {
@@ -278,11 +358,38 @@ function BlockfrontApp() {
         }),
       };
 
+      const masteryUpdate = applyWeaponMasteryUpdates(
+        cur.weaponMastery,
+        cur.unlockedSkins,
+        res.weaponBreakdown
+      );
+
+      const isRanked = res.mode === 'ranked-1v1' || res.mode === 'ranked-2v2';
+      const curMmr = cur.mmr ?? 1000;
+      const mmrDelta = isRanked
+        ? res.mmrDelta ??
+          computeRankedDelta(
+            curMmr,
+            curMmr,
+            res.result,
+            res.eliminations,
+            res.headshots,
+            (cur.rankedMatches ?? 0) < 5
+          )
+        : 0;
+      const nextMmr = isRanked ? Math.max(0, res.newMmr ?? curMmr + mmrDelta) : curMmr;
+
       const updated: PlayerProfile = {
         ...cur,
         level,
         xp,
         keys: cur.keys + res.keysEarned,
+        mmr: nextMmr,
+        rankedWins: (cur.rankedWins ?? 0) + (isRanked && res.result === 'win' ? 1 : 0),
+        rankedMatches: (cur.rankedMatches ?? 0) + (isRanked ? 1 : 0),
+        rankedPeakMmr: Math.max(cur.rankedPeakMmr ?? curMmr, nextMmr),
+        weaponMastery: masteryUpdate.nextMastery,
+        unlockedSkins: masteryUpdate.nextUnlockedSkins,
         stats: {
           wins: cur.stats.wins + (res.result === 'win' ? 1 : 0),
           losses: cur.stats.losses + (res.result === 'loss' ? 1 : 0),
@@ -324,15 +431,35 @@ function BlockfrontApp() {
       setMatchHistory((prev) => [record, ...prev].slice(0, 20));
       if (!updated.isGuest) {
         saveMatchRecord(updated.uid, record).catch((err) => console.error('Match log error:', err));
+        if (isRanked) {
+          window.setTimeout(() => {
+            refreshLeaderboard().catch(() => {});
+          }, 500);
+        }
       }
-      if (nextTier > prevTier) {
+
+      if (masteryUpdate.newlyUnlockedCamos.length > 0) {
+        const first = masteryUpdate.newlyUnlockedCamos[0];
+        notify(`Weapon Mastery Camo Unlocked: ${first.name}!`);
+      } else if (isRanked && mmrDelta !== 0) {
+        notify(`Ranked MMR ${mmrDelta >= 0 ? '+' : ''}${mmrDelta} (${getRankInfo(nextMmr).label})`);
+      } else if (nextTier > prevTier) {
         notify(`Battle Pass Tier ${nextTier} unlocked! (+${gainedBpXp} BP XP)`);
       } else if (leveledUp) {
         notify(`Level Up! You reached Level ${level}.`);
       }
     },
-    [notify, persistProfile]
+    [notify, persistProfile, refreshLeaderboard]
   );
+
+  // Detect coarse pointer changes dynamically
+  useEffect(() => {
+    const mq = window.matchMedia?.('(pointer: coarse)');
+    if (!mq) return;
+    const onChange = () => setHasCoarsePointer(mq.matches || navigator.maxTouchPoints > 0);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
 
   // Mount Three.js engine once
   useEffect(() => {
@@ -344,6 +471,7 @@ function BlockfrontApp() {
       handleMatchCompleted,
       (action) => {
         setInHub(false);
+        setMobileHubMenuOpen(false);
         if (action === 'queue-1v1') {
           engine.showMenuArena('hub-lobby');
           setTab('play');
@@ -361,10 +489,12 @@ function BlockfrontApp() {
           notify('Searching for TDM match...');
         } else if (action === 'practice') {
           setInMatch(true);
+          setMobileMatchPaused(false);
           engine.startPractice({
             mapId: 'container-yard',
             difficulty: 'skilled',
             teamSize: 1,
+            practiceMode: 'duel',
             loadout: profileRef.current.loadout,
             skins: profileRef.current.skins,
           });
@@ -406,16 +536,23 @@ function BlockfrontApp() {
             callsign: cloudProfile.callsign,
             loadout: cloudProfile.loadout,
             skins: cloudProfile.skins,
+            mmr: cloudProfile.mmr ?? 1000,
+            prestige: cloudProfile.prestige ?? 0,
           });
-          const [acctSettings, matches] = await Promise.all([
+          const [acctSettings, matches, leaders, friends] = await Promise.all([
             loadAccountSettings(user.uid),
             loadRecentMatches(user.uid),
+            loadGlobalLeaderboard(50).catch(() => []),
+            loadFriendships(user.uid).catch(() => []),
           ]);
           if (acctSettings) {
             setSettings(acctSettings);
             engineRef.current?.setSettings(acctSettings);
           }
           setMatchHistory(matches);
+          setLeaderboard(leaders);
+          engineRef.current?.updateLeaderboardBoard(leaders);
+          setFriendships(friends);
         } catch (err) {
           console.error('Failed to load Firebase profile:', err);
           notify('Could not sync cloud profile. Please try again.');
@@ -425,6 +562,9 @@ function BlockfrontApp() {
       } else {
         setIsAuthenticated(false);
         setMatchHistory([]);
+        setFriendships([]);
+        setFriendsOnline({});
+        setParty(null);
         gameNetwork.disconnect();
         const placeholder = loadGuestProfile();
         setProfile(placeholder);
@@ -434,11 +574,42 @@ function BlockfrontApp() {
     return unsub;
   }, [notify]);
 
+  // Periodically check online status of accepted friends
+  useEffect(() => {
+    if (connStatus !== 'connected' || profile.isGuest) return;
+    const pollOnline = () => {
+      const ids = friendshipsRef.current
+        .filter((f) => f.status === 'accepted')
+        .map((f) => f.users.find((u) => u !== profileRef.current.uid))
+        .filter((id): id is string => Boolean(id));
+      if (ids.length > 0) {
+        gameNetwork.send({ type: 'friends:checkOnline', ids });
+      }
+    };
+    pollOnline();
+    const timer = window.setInterval(pollOnline, 15000);
+    return () => window.clearInterval(timer);
+  }, [connStatus, profile.isGuest, friendships.length]);
+
   // WebSocket listeners
   useEffect(() => {
     const unsubStatus = gameNetwork.onStatus(setConnStatus);
     const unsubMsg = gameNetwork.onMessage((msg: ServerMessage) => {
-      if (msg.type === 'queue:status') {
+      if (msg.type === 'auth:ok') {
+        if (pendingPartyJoinRef.current) {
+          const code = pendingPartyJoinRef.current;
+          pendingPartyJoinRef.current = null;
+          gameNetwork.send({ type: 'party:join', partyCode: code });
+          window.history.replaceState({}, '', window.location.pathname);
+          notify(`Joining party ${code}...`);
+        } else if (pendingRoomJoinRef.current) {
+          const code = pendingRoomJoinRef.current;
+          pendingRoomJoinRef.current = null;
+          gameNetwork.send({ type: 'lobby:join', roomCode: code });
+          window.history.replaceState({}, '', window.location.pathname);
+          notify(`Joining lobby ${code}...`);
+        }
+      } else if (msg.type === 'queue:status') {
         setQueueState({
           mode: msg.mode,
           position: msg.position,
@@ -460,8 +631,15 @@ function BlockfrontApp() {
         if (enteredPlay) {
           setInHub(false);
           setInMatch(true);
+          setMobileMatchPaused(false);
           engineRef.current?.startOnlineMatch(msg.room);
         }
+      } else if (msg.type === 'party:snapshot') {
+        setParty(msg.party);
+      } else if (msg.type === 'party:inviteReceived') {
+        setPartyInvite({ partyCode: msg.partyCode, fromCallsign: msg.fromCallsign });
+      } else if (msg.type === 'friends:onlineList') {
+        setFriendsOnline(msg.online);
       } else if (msg.type === 'error') {
         notify(msg.message);
       }
@@ -488,6 +666,7 @@ function BlockfrontApp() {
   const handleEnterHub = () => {
     setInMatch(false);
     setInHub(true);
+    setMobileHubMenuOpen(false);
     engineRef.current?.enterHubLobby();
   };
 
@@ -497,6 +676,7 @@ function BlockfrontApp() {
       return;
     }
     setInHub(false);
+    setMobileHubMenuOpen(false);
     if (action === 'queue-1v1') {
       engineRef.current?.showMenuArena('hub-lobby');
       setTab('play');
@@ -526,35 +706,46 @@ function BlockfrontApp() {
   const handleStartPractice = (mapId = practiceMapId) => {
     setInHub(false);
     setInMatch(true);
+    setMobileMatchPaused(false);
+    setMobileScoreboard(false);
     setActiveRoom(null);
     engineRef.current?.startPractice({
       mapId,
       difficulty: practiceDifficulty,
       teamSize: practiceTeamSize,
+      practiceMode,
       loadout: profile.loadout,
       skins: profile.skins,
     });
   };
 
-  const handleQueueMode = (mode: Exclude<GameMode, 'practice' | 'custom'>) => {
+  const handleQueueMode = (mode: QueueMode) => {
     if (connStatus !== 'connected') {
       gameNetwork.connect({
         playerId: profile.uid,
         callsign: profile.callsign,
         loadout: profile.loadout,
         skins: profile.skins,
+        mmr: profile.mmr ?? 1000,
+        prestige: profile.prestige ?? 0,
       });
     }
-    gameNetwork.send({ type: 'queue:join', mode });
-    notify(`Searching for ${mode.toUpperCase()} match...`);
+    if (party && party.leaderId === profile.uid && party.members.length > 1) {
+      gameNetwork.send({ type: 'party:queue', mode });
+      notify(`Queuing squad (${party.members.length}) for ${mode.toUpperCase()}...`);
+    } else {
+      gameNetwork.send({ type: 'queue:join', mode });
+      notify(`Searching for ${mode.toUpperCase()} match...`);
+    }
   };
 
-  const handleCreateCustom = () => {
-    gameNetwork.send({
-      type: 'lobby:create',
-      mode: 'custom',
-      settings: { roundsToWin: 5, roundTimeSec: 90, botFill: true, botDifficulty: 'skilled' },
-    });
+  const handleCreateCustom = (modeOverride?: GameMode) => {
+    const mode = modeOverride ?? customMode;
+    if (party && party.leaderId === profile.uid && party.members.length > 1) {
+      gameNetwork.send({ type: 'party:createCustom', mode });
+    } else {
+      gameNetwork.send({ type: 'lobby:create', mode });
+    }
   };
 
   const handleJoinCustom = () => {
@@ -573,6 +764,11 @@ function BlockfrontApp() {
     }
     setInMatch(false);
     setInHub(false);
+    setMobileMatchPaused(false);
+    setMobileHubMenuOpen(false);
+    setMobileScoreboard(false);
+    engineRef.current?.setTouchInput(0, 0, false);
+    engineRef.current?.setVirtualFire(false);
     engineRef.current?.showMenuArena(previewMapId);
   };
 
@@ -582,6 +778,52 @@ function BlockfrontApp() {
     } else {
       handleStartPractice(hud.mapId);
     }
+  };
+
+  const handlePrestige = () => {
+    const cur = profileRef.current;
+    const prestige = cur.prestige ?? 0;
+    if (cur.level < PRESTIGE_UNLOCK_LEVEL || prestige >= MAX_PRESTIGE) return;
+    const nextPrestige = prestige + 1;
+    persistProfile({
+      ...cur,
+      prestige: nextPrestige,
+      level: 1,
+      xp: 0,
+      keys: cur.keys + 150,
+    });
+    if (!cur.isGuest) {
+      window.setTimeout(() => refreshLeaderboard().catch(() => {}), 400);
+    }
+    notify(`Prestige ${formatPrestigeBadge(nextPrestige)} reached! +150 Block Keys awarded.`);
+  };
+
+  const handleAddFriend = async (callsign: string) => {
+    if (profile.isGuest) return;
+    const found = await lookupPlayerByCallsign(callsign);
+    if (!found) {
+      notify(`No operator found with callsign "${callsign}".`);
+      return;
+    }
+    if (found.uid === profile.uid) {
+      notify('You cannot add yourself as a friend.');
+      return;
+    }
+    await sendFriendRequest({ uid: profile.uid, callsign: profile.callsign }, found.uid, found.callsign);
+    await refreshFriendships(profile.uid);
+    notify(`Friend request sent to ${found.callsign}.`);
+  };
+
+  const handleAcceptFriend = async (edgeId: string) => {
+    await acceptFriendRequest(edgeId);
+    await refreshFriendships(profile.uid);
+    notify('Friend request accepted!');
+  };
+
+  const handleRemoveFriend = async (edgeId: string) => {
+    await removeFriendRelation(edgeId);
+    await refreshFriendships(profile.uid);
+    notify('Friend removed.');
   };
 
   const handleEquipWeapon = (slot: WeaponSlot, weaponId: string) => {
@@ -861,6 +1103,16 @@ function BlockfrontApp() {
     notify('Signed out.');
   };
 
+  const rankInfo = getRankInfo(profile.mmr ?? 1000);
+  const prestigeBadge = formatPrestigeBadge(profile.prestige ?? 0);
+  const pendingFriendCount = friendships.filter(
+    (f) => f.status === 'pending' && f.addresseeId === profile.uid
+  ).length;
+  const showTouchControls =
+    touchActive &&
+    ((inMatch && hud.phase !== 'weapon-pick' && hud.phase !== 'match-end' && hud.phase !== 'voting' && !hud.killcam && !mobileMatchPaused) ||
+      (inHub && !inMatch && !mobileHubMenuOpen));
+
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#0b1120] text-slate-100">
       {/* Isolated full-screen WebGL canvas mount (never unmounted by React UI updates) */}
@@ -871,10 +1123,23 @@ function BlockfrontApp() {
         <MatchHud
           hud={hud}
           settings={settings}
+          touchActive={touchActive}
+          mobilePaused={mobileMatchPaused}
+          showScoreboardOverride={mobileScoreboard}
+          onSetMobilePaused={(paused) => {
+            setMobileMatchPaused(paused);
+            if (paused) {
+              engineRef.current?.setTouchInput(0, 0, false);
+              engineRef.current?.setVirtualFire(false);
+            }
+          }}
           onUpdateSettings={handleUpdateSettings}
           onResumeLock={() => engineRef.current?.requestPointerLock()}
           onLeaveMatch={handleLeaveMatch}
           onRematch={handleRematch}
+          onSkipKillcam={() => engineRef.current?.skipKillcam()}
+          onCycleSpectator={(dir) => engineRef.current?.cycleSpectator(dir)}
+          onToggleFreeCam={() => engineRef.current?.toggleFreeCam()}
           connectionStatus={connStatus}
         />
       )}
@@ -883,7 +1148,7 @@ function BlockfrontApp() {
       {inMatch && hud.phase === 'weapon-pick' && !activeRoom && (
         <WeaponPickModal
           mapName={hud.mapName}
-          modeLabel="Bot Practice"
+          modeLabel={practiceMode === 'gun-game' ? 'Gun Game' : practiceMode === 'koth' ? 'King of the Hill' : 'Bot Practice'}
           timeRemainingSec={hud.timeRemainingSec}
           totalSec={15}
           loadout={profile.loadout}
@@ -923,13 +1188,39 @@ function BlockfrontApp() {
         <HubHud
           hud={hud}
           winStreak={profile.stats.winStreak}
+          touchActive={touchActive}
+          mobileMenuOpen={mobileHubMenuOpen}
+          onSetMobileMenuOpen={(open) => {
+            setMobileHubMenuOpen(open);
+            if (open) {
+              engineRef.current?.setTouchInput(0, 0, false);
+              engineRef.current?.setVirtualFire(false);
+            }
+          }}
           onExitHub={() => {
             setInHub(false);
+            setMobileHubMenuOpen(false);
             engineRef.current?.showMenuArena('hub-lobby');
           }}
           onResumeLock={() => engineRef.current?.requestPointerLock()}
           onTriggerAction={handleHubAction}
           onSelectRangeWeapon={(id) => engineRef.current?.setHubTestWeapon(id)}
+        />
+      )}
+
+      {/* Multi-Touch Mobile Controls Overlay (Playable Match or Hub) */}
+      {showTouchControls && (
+        <MobileTouchHud
+          engine={engineRef.current}
+          hud={hud}
+          autoFire={Boolean(settings.autoFire)}
+          onOpenPause={() => {
+            engineRef.current?.setTouchInput(0, 0, false);
+            engineRef.current?.setVirtualFire(false);
+            if (inHub) setMobileHubMenuOpen(true);
+            else setMobileMatchPaused(true);
+          }}
+          onToggleScoreboard={inMatch ? () => setMobileScoreboard((cur) => !cur) : undefined}
         />
       )}
 
@@ -962,7 +1253,7 @@ function BlockfrontApp() {
           />
 
           {/* Strict 3-Zone Top Bar Contract */}
-          <header className="relative z-10 flex items-center justify-between gap-8 border-b border-white/10 bg-[#0b1120]/88 px-6 py-4">
+          <header className="relative z-10 flex items-center justify-between gap-6 border-b border-white/10 bg-[#0b1120]/88 px-6 py-4">
             <button
               onClick={() => setTab('play')}
               className="font-display text-2xl font-extrabold tracking-tight text-white whitespace-nowrap shrink-0"
@@ -1001,7 +1292,25 @@ function BlockfrontApp() {
               })}
             </nav>
 
-            <div className="flex items-center shrink-0">
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                onClick={() => setShowSocialDrawer(true)}
+                className="flex items-center gap-1.5 rounded border border-white/15 bg-[#111827] px-3 py-2 text-xs font-semibold text-white hover:border-sky-400 whitespace-nowrap shrink-0"
+              >
+                <Users className="h-3.5 w-3.5 text-sky-400" />
+                <span>Squad</span>
+                {(party?.members.length ?? 0) > 0 && (
+                  <span className="rounded bg-sky-500/25 px-1.5 py-0.5 font-mono-nums text-[10px] font-bold text-sky-300">
+                    {party?.members.length}/4
+                  </span>
+                )}
+                {pendingFriendCount > 0 && (
+                  <span className="rounded-full bg-amber-400 px-1.5 py-0.5 font-mono-nums text-[10px] font-black text-slate-950">
+                    {pendingFriendCount}
+                  </span>
+                )}
+              </button>
+
               {profile.isGuest ? (
                 <button
                   onClick={() => setShowAuthModal(true)}
@@ -1012,9 +1321,17 @@ function BlockfrontApp() {
               ) : (
                 <button
                   onClick={() => setTab('career')}
-                  className="rounded border border-white/15 bg-[#111827] px-4 py-2 text-xs font-semibold text-white hover:border-amber-400 whitespace-nowrap shrink-0"
+                  className="flex items-center gap-2 rounded border border-white/15 bg-[#111827] px-3.5 py-2 text-xs font-semibold text-white hover:border-amber-400 whitespace-nowrap shrink-0"
                 >
-                  {profile.callsign} · Lvl {profile.level}
+                  {prestigeBadge && (
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono-nums text-[10px] font-black text-amber-300">
+                      {prestigeBadge}
+                    </span>
+                  )}
+                  <span>{profile.callsign}</span>
+                  <span className="font-mono-nums text-[11px]" style={{ color: rankInfo.color }}>
+                    · {rankInfo.label}
+                  </span>
                 </button>
               )}
             </div>
@@ -1046,8 +1363,14 @@ function BlockfrontApp() {
                 <div className="grid grid-cols-1 items-start gap-10 lg:grid-cols-12">
                   {/* Hero Left Column */}
                   <div className="lg:col-span-6">
-                    <div className="text-xs font-medium text-amber-400">
-                      Competitive Arena FPS · First to 5 Rounds · 150 HP
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-amber-400">
+                      <span>Competitive Arena FPS · Ranked · Gun Game · KOTH</span>
+                      <span
+                        className="rounded border px-2 py-0.5 font-mono-nums text-[11px] font-bold"
+                        style={{ color: rankInfo.color, borderColor: rankInfo.border, backgroundColor: rankInfo.bg }}
+                      >
+                        {rankInfo.label} · {profile.mmr ?? 1000} MMR
+                      </span>
                     </div>
                     <h1
                       className="mt-2 font-display text-6xl font-extrabold leading-[0.95] tracking-tight text-white sm:text-7xl"
@@ -1056,8 +1379,8 @@ function BlockfrontApp() {
                       Fast Duels. Sharp Aim. Zero Download.
                     </h1>
                     <p className="mt-4 max-w-xl text-base leading-relaxed text-slate-300">
-                      Drop into compact 1v1 and 2v2 arena duels with sprint-slide movement, responsive ADS,
-                      14 original weapons, and real-time online matchmaking.
+                      Drop into Ranked 1v1/2v2, Gun Game, or King of the Hill with sprint-slide movement,
+                      weapon mastery camos, killcam replays, and mobile auto-fire support.
                     </p>
 
                     <div className="mt-6 flex flex-wrap items-center gap-3">
@@ -1074,10 +1397,10 @@ function BlockfrontApp() {
                         Play Bot Practice
                       </button>
                       <button
-                        onClick={() => handleQueueMode('1v1')}
-                        className="rounded border border-white/20 bg-[#111827] px-6 py-3 text-sm font-semibold text-white hover:border-amber-400 whitespace-nowrap"
+                        onClick={() => handleQueueMode('ranked-1v1')}
+                        className="flex items-center gap-1.5 rounded border border-amber-400/50 bg-amber-500/15 px-5 py-3 text-sm font-bold text-amber-300 hover:bg-amber-500/25 whitespace-nowrap"
                       >
-                        Queue 1v1 Duel
+                        <Trophy className="h-4 w-4" /> Queue Ranked
                       </button>
                       <button
                         onClick={() => setShowSettingsModal(true)}
@@ -1095,7 +1418,7 @@ function BlockfrontApp() {
                             Searching {queueState.mode.toUpperCase()} ({queueState.position}/{queueState.needed})
                           </div>
                           <div className="font-mono-nums text-xs text-slate-400">
-                            Elapsed: {queueState.elapsedSec}s · Waiting for real players
+                            Elapsed: {queueState.elapsedSec}s · Waiting for players
                           </div>
                         </div>
                         <button
@@ -1107,8 +1430,27 @@ function BlockfrontApp() {
                       </div>
                     )}
 
+                    {/* Active Party Squad Strip */}
+                    {party && (
+                      <div className="mt-4 flex max-w-md items-center justify-between rounded border border-sky-400/35 bg-sky-950/35 px-4 py-2.5 text-xs">
+                        <div className="flex items-center gap-2">
+                          <Crown className="h-4 w-4 text-amber-400" />
+                          <span className="font-bold text-white">Squad {party.partyCode}</span>
+                          <span className="text-sky-300 font-mono-nums">{party.members.length}/4 Players</span>
+                        </div>
+                        <button
+                          onClick={() => setShowSocialDrawer(true)}
+                          className="font-bold text-sky-300 hover:text-white"
+                        >
+                          Manage Squad →
+                        </button>
+                      </div>
+                    )}
+
                     <div className="mt-8 flex flex-wrap items-center gap-4 text-xs text-slate-300">
-                      <span>Level {profile.level}</span>
+                      <span>
+                        {prestigeBadge ? `${prestigeBadge} · ` : ''}Level {profile.level}
+                      </span>
                       <span>·</span>
                       <span className="font-mono-nums text-amber-400">{profile.keys} Block Keys</span>
                       <span>·</span>
@@ -1123,25 +1465,40 @@ function BlockfrontApp() {
                   {/* Right Column: Mode Selector & Custom Lobby */}
                   <div className="space-y-4 rounded-lg border border-white/12 bg-[#0f172a]/92 p-5 lg:col-span-6">
                     <div className="flex items-center justify-between border-b border-white/10 pb-3">
-                      <h2 className="font-display text-2xl font-bold text-white">Game Modes</h2>
+                      <h2 className="font-display text-2xl font-bold text-white">Online Modes</h2>
                       <span className="text-xs text-slate-400">
                         {connStatus === 'connected' ? 'Multiplayer Connected' : 'Offline Practice Ready'}
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2.5">
+                    <div className="grid grid-cols-2 gap-2">
                       {([
-                        { mode: '1v1', title: '1v1 Duel', desc: 'First to 5 rounds · Ranked format' },
-                        { mode: '2v2', title: '2v2 Team Duel', desc: 'Two squads · Shared scoreboard' },
-                        { mode: 'tdm', title: 'Team Deathmatch', desc: 'Large maps · First to 25 elims' },
-                        { mode: 'ffa', title: 'Free-For-All', desc: 'Large maps · First to 15 elims' },
+                        { mode: 'ranked-1v1', title: 'Ranked 1v1', desc: 'ELO Duel · Climb Bronze → Apex', ranked: true },
+                        { mode: 'ranked-2v2', title: 'Ranked 2v2', desc: 'Competitive Duo · Shared MMR', ranked: true },
+                        { mode: 'gun-game', title: 'Gun Game', desc: '12-weapon ladder · Melee demotes', ranked: false },
+                        { mode: 'koth', title: 'King of the Hill', desc: 'Rotating capture hill · First to 100', ranked: false },
+                        { mode: '1v1', title: '1v1 Casual', desc: 'First to 5 rounds · Compact arenas', ranked: false },
+                        { mode: '2v2', title: '2v2 Team Duel', desc: 'Two squads · Best of 9 rounds', ranked: false },
+                        { mode: 'tdm', title: 'Team Deathmatch', desc: 'Large maps · First to 25 elims', ranked: false },
+                        { mode: 'ffa', title: 'Free-For-All', desc: 'Large maps · First to 15 elims', ranked: false },
                       ] as const).map((item) => (
                         <button
                           key={item.mode}
                           onClick={() => handleQueueMode(item.mode)}
-                          className="flex flex-col items-start rounded border border-white/10 bg-[#111827] p-3.5 text-left transition-colors hover:border-amber-400"
+                          className={`flex flex-col items-start rounded border p-3 text-left transition-colors ${
+                            item.ranked
+                              ? 'border-amber-400/35 bg-amber-500/10 hover:border-amber-400'
+                              : 'border-white/10 bg-[#111827] hover:border-sky-400'
+                          }`}
                         >
-                          <span className="font-display text-xl font-bold text-white">{item.title}</span>
+                          <div className="flex w-full items-center justify-between gap-1">
+                            <span className="font-display text-lg font-bold text-white">{item.title}</span>
+                            {item.ranked && (
+                              <span className="rounded bg-amber-400/20 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider text-amber-300">
+                                ELO
+                              </span>
+                            )}
+                          </div>
                           <span className="mt-0.5 text-[11px] text-slate-400">{item.desc}</span>
                         </button>
                       ))}
@@ -1149,21 +1506,40 @@ function BlockfrontApp() {
 
                     {/* Bot Practice Quick Config */}
                     <div className="rounded border border-white/10 bg-[#111827] p-4 space-y-3">
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-sm font-semibold text-white">Bot Practice Setup</span>
                         <div className="flex items-center gap-1 rounded bg-[#0b1120] p-0.5 text-[11px]">
-                          {([1, 2] as const).map((sz) => (
+                          {([
+                            { id: 'duel', label: 'Duel' },
+                            { id: 'gun-game', label: 'Gun Game' },
+                            { id: 'koth', label: 'KOTH' },
+                          ] as const).map((pm) => (
                             <button
-                              key={sz}
-                              onClick={() => setPracticeTeamSize(sz)}
-                              className={`rounded px-2.5 py-1 font-semibold ${
-                                practiceTeamSize === sz ? 'bg-amber-500 text-slate-950' : 'text-slate-400'
+                              key={pm.id}
+                              onClick={() => setPracticeMode(pm.id)}
+                              className={`rounded px-2.5 py-1 font-semibold whitespace-nowrap ${
+                                practiceMode === pm.id ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
                               }`}
                             >
-                              {sz}v{sz}
+                              {pm.label}
                             </button>
                           ))}
                         </div>
+                        {practiceMode === 'duel' && (
+                          <div className="flex items-center gap-1 rounded bg-[#0b1120] p-0.5 text-[11px]">
+                            {([1, 2] as const).map((sz) => (
+                              <button
+                                key={sz}
+                                onClick={() => setPracticeTeamSize(sz)}
+                                className={`rounded px-2 py-1 font-semibold ${
+                                  practiceTeamSize === sz ? 'bg-sky-400 text-slate-950' : 'text-slate-400'
+                                }`}
+                              >
+                                {sz}v{sz}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
                       <div className="grid grid-cols-2 gap-2.5">
                         <select
@@ -1191,10 +1567,26 @@ function BlockfrontApp() {
 
                     {/* Custom Private Lobby */}
                     <div className="rounded border border-white/10 bg-[#111827] p-4">
-                      <div className="mb-2 text-sm font-semibold text-white">Custom Private Lobby</div>
+                      <div className="mb-2 flex items-center justify-between">
+                        <span className="text-sm font-semibold text-white">Custom Private Lobby</span>
+                        <span className="flex items-center gap-1 text-[11px] text-slate-400">
+                          <Link2 className="h-3 w-3" /> Invite link inside lobby
+                        </span>
+                      </div>
                       <div className="flex flex-wrap gap-2">
+                        <select
+                          value={customMode}
+                          onChange={(e) => setCustomMode(e.target.value as GameMode)}
+                          className="rounded border border-white/15 bg-[#0b1120] px-2.5 py-2 text-xs text-white outline-none focus:border-amber-400"
+                        >
+                          <option value="custom">Round Duel</option>
+                          <option value="gun-game">Gun Game</option>
+                          <option value="koth">King of the Hill</option>
+                          <option value="tdm">Team Deathmatch</option>
+                          <option value="ffa">Free-For-All</option>
+                        </select>
                         <button
-                          onClick={handleCreateCustom}
+                          onClick={() => handleCreateCustom()}
                           className="rounded bg-slate-800 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-700 whitespace-nowrap"
                         >
                           Create Lobby
@@ -1205,7 +1597,7 @@ function BlockfrontApp() {
                           value={joinCodeInput}
                           onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
                           placeholder="Room Code"
-                          className="flex-1 min-w-[110px] rounded border border-white/15 bg-[#0b1120] px-3 py-2 font-mono-nums text-xs uppercase text-white outline-none focus:border-amber-400"
+                          className="flex-1 min-w-[96px] rounded border border-white/15 bg-[#0b1120] px-3 py-2 font-mono-nums text-xs uppercase text-white outline-none focus:border-amber-400"
                         />
                         <button
                           onClick={handleJoinCustom}
@@ -1268,12 +1660,71 @@ function BlockfrontApp() {
               <CareerView
                 profile={profile}
                 matchHistory={matchHistory}
+                leaderboard={leaderboard}
+                onPrestige={handlePrestige}
+                onRefreshLeaderboard={() => {
+                  refreshLeaderboard().catch(() => {});
+                }}
                 onClaimChallenge={handleClaimChallenge}
                 onOpenAuth={() => setShowAuthModal(true)}
                 onSignOut={handleSignOut}
               />
             )}
           </main>
+        </div>
+      )}
+
+      {/* Friends & Party Squad Drawer */}
+      {showSocialDrawer && (
+        <SocialDrawer
+          profile={profile}
+          party={party}
+          friends={friendships}
+          friendsOnline={friendsOnline}
+          onClose={() => setShowSocialDrawer(false)}
+          onCreateParty={() => gameNetwork.send({ type: 'party:create' })}
+          onJoinParty={(code) => gameNetwork.send({ type: 'party:join', partyCode: code })}
+          onLeaveParty={() => gameNetwork.send({ type: 'party:leave' })}
+          onTogglePartyReady={(ready) => gameNetwork.send({ type: 'party:ready', ready })}
+          onKickPartyMember={(memberId) => gameNetwork.send({ type: 'party:kick', targetPlayerId: memberId })}
+          onQueueAsParty={(mode) => gameNetwork.send({ type: 'party:queue', mode })}
+          onCreateCustomAsParty={(mode) => gameNetwork.send({ type: 'party:createCustom', mode })}
+          onInviteFriendToParty={(targetPlayerId) => {
+            gameNetwork.send({ type: 'party:inviteFriend', targetPlayerId });
+            notify('Party invite sent!');
+          }}
+          onAddFriend={handleAddFriend}
+          onAcceptFriend={handleAcceptFriend}
+          onRemoveFriend={handleRemoveFriend}
+        />
+      )}
+
+      {/* Incoming Party Invite Banner */}
+      {partyInvite && !inMatch && (
+        <div className="fixed right-5 top-20 z-50 flex items-center gap-4 rounded-lg border border-sky-400/50 bg-[#0f172a]/96 px-4 py-3 shadow-2xl">
+          <div>
+            <div className="text-xs font-bold text-sky-300">Squad Invite</div>
+            <div className="text-sm font-semibold text-white">
+              {partyInvite.fromCallsign} invited you to party <span className="font-mono-nums text-amber-300">{partyInvite.partyCode}</span>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                gameNetwork.send({ type: 'party:join', partyCode: partyInvite.partyCode });
+                setPartyInvite(null);
+              }}
+              className="rounded bg-sky-400 px-3 py-1.5 text-xs font-black text-slate-950 hover:bg-sky-300"
+            >
+              Join
+            </button>
+            <button
+              onClick={() => setPartyInvite(null)}
+              className="rounded border border-white/15 px-2.5 py-1.5 text-xs text-slate-300 hover:text-white"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 

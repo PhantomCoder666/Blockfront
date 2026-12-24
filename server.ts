@@ -6,23 +6,27 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
-import { getArenaById, pickMapVoteOptions } from './src/shared/maps.js';
+import { getArenaById, getKothHillsForArena, pickMapVoteOptions } from './src/shared/maps.js';
+import { GUN_GAME_LADDER } from './src/shared/mastery.js';
 import { raycastArena, raycastPlayerHitbox, stepProjectile } from './src/shared/physics.js';
 import { calculateMatchRewards, sanitizeCallsign } from './src/shared/progression.js';
+import { computeRankedDelta } from './src/shared/ranked.js';
 import type {
   ActiveProjectile,
   ArenaSpec,
   GameMode,
   KillFeedEvent,
+  KothHillState,
   LobbySettings,
   LoadoutSelection,
   MatchPhase,
   NetPlayerState,
+  PartyState,
+  QueueMode,
   RoomSnapshot,
   ServerMessage,
   SkinSelection,
   TeamId,
-  WeaponSlot,
 } from './src/shared/types.js';
 import {
   computeWeaponDamage,
@@ -49,12 +53,21 @@ interface ConnectedClient {
   callsign: string;
   loadout: LoadoutSelection;
   skins: SkinSelection;
+  mmr: number;
+  prestige: number;
   reconnectToken: string;
   roomCode: string | null;
-  queueMode: Exclude<GameMode, 'practice' | 'custom'> | null;
+  partyCode: string | null;
+  queueMode: QueueMode | null;
   queuedAt: number;
   lastFireAt: Record<string, number>;
   lastMoveAt: number;
+}
+
+interface InternalParty {
+  partyCode: string;
+  leaderId: string;
+  members: Map<string, { id: string; callsign: string; ready: boolean; mmr: number; prestige: number }>;
 }
 
 interface InternalPlayer extends NetPlayerState {
@@ -89,6 +102,9 @@ interface ServerRoom {
   roundReason: string;
   killFeed: KillFeedEvent[];
   projectiles: ActiveProjectile[];
+  kothHill: KothHillState | null;
+  kothAccumBlue: number;
+  kothAccumRed: number;
   lastTickAt: number;
   lastSnapshotAt: number;
   rewardsSent: boolean;
@@ -119,6 +135,8 @@ const LobbySettingsSchema = z.object({
   bannedWeapons: z.array(z.string().max(40)).max(8).optional(),
 });
 
+const QUEUE_MODES: QueueMode[] = ['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'tdm', 'ffa', 'gun-game', 'koth'];
+
 const ClientMsgSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('auth:identify'),
@@ -126,16 +144,18 @@ const ClientMsgSchema = z.discriminatedUnion('type', [
     callsign: z.string().min(1).max(30),
     loadout: LoadoutSchema,
     skins: SkinsSchema,
+    mmr: z.number().finite().min(0).max(5000).optional(),
+    prestige: z.number().int().min(0).max(20).optional(),
     reconnectToken: z.string().max(128).optional(),
   }),
   z.object({
     type: z.literal('queue:join'),
-    mode: z.enum(['1v1', '2v2', 'tdm', 'ffa']),
+    mode: z.enum(['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'tdm', 'ffa', 'gun-game', 'koth']),
   }),
   z.object({ type: z.literal('queue:leave') }),
   z.object({
     type: z.literal('lobby:create'),
-    mode: z.enum(['1v1', '2v2', 'practice', 'tdm', 'ffa', 'custom']),
+    mode: z.enum(['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'practice', 'tdm', 'ffa', 'gun-game', 'koth', 'custom']),
     settings: LobbySettingsSchema.optional(),
   }),
   z.object({ type: z.literal('lobby:join'), roomCode: z.string().min(4).max(8) }),
@@ -146,6 +166,21 @@ const ClientMsgSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('lobby:voteMap'), mapId: z.string().min(1).max(40) }),
   z.object({ type: z.literal('lobby:start') }),
   z.object({ type: z.literal('lobby:loadout'), loadout: LoadoutSchema, skins: SkinsSchema }),
+  z.object({ type: z.literal('party:create') }),
+  z.object({ type: z.literal('party:join'), partyCode: z.string().min(4).max(8) }),
+  z.object({ type: z.literal('party:leave') }),
+  z.object({ type: z.literal('party:ready'), ready: z.boolean() }),
+  z.object({ type: z.literal('party:inviteFriend'), targetPlayerId: z.string().min(2).max(128) }),
+  z.object({ type: z.literal('party:kick'), targetPlayerId: z.string().min(2).max(128) }),
+  z.object({
+    type: z.literal('party:queue'),
+    mode: z.enum(['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'tdm', 'ffa', 'gun-game', 'koth']),
+  }),
+  z.object({
+    type: z.literal('party:createCustom'),
+    mode: z.enum(['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'practice', 'tdm', 'ffa', 'gun-game', 'koth', 'custom']),
+  }),
+  z.object({ type: z.literal('friends:checkOnline'), ids: z.array(z.string().max(128)).max(50) }),
   z.object({
     type: z.literal('combat:move'),
     x: z.number().finite(),
@@ -185,21 +220,30 @@ const clientsByWs = new Map<WebSocket, ConnectedClient>();
 const clientsByPlayerId = new Map<string, ConnectedClient>();
 const tokenToPlayerId = new Map<string, string>();
 const rooms = new Map<string, ServerRoom>();
-const queues: Record<Exclude<GameMode, 'practice' | 'custom'>, string[]> = {
+const parties = new Map<string, InternalParty>();
+const queues: Record<QueueMode, string[]> = {
   '1v1': [],
   '2v2': [],
+  'ranked-1v1': [],
+  'ranked-2v2': [],
   tdm: [],
   ffa: [],
+  'gun-game': [],
+  koth: [],
 };
 
-const QUEUE_REQUIRED: Record<Exclude<GameMode, 'practice' | 'custom'>, number> = {
+const QUEUE_REQUIRED: Record<QueueMode, number> = {
   '1v1': 2,
   '2v2': 4,
+  'ranked-1v1': 2,
+  'ranked-2v2': 4,
   tdm: 4,
   ffa: 3,
+  'gun-game': 3,
+  koth: 4,
 };
 
-function genRoomCode(): string {
+function genCode(existing: { has(k: string): boolean }): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code = '';
   do {
@@ -207,8 +251,12 @@ function genRoomCode(): string {
     for (let i = 0; i < 6; i++) {
       code += chars[Math.floor(Math.random() * chars.length)];
     }
-  } while (rooms.has(code));
+  } while (existing.has(code));
   return code;
+}
+
+function genRoomCode(): string {
+  return genCode(rooms);
 }
 
 function sendJson(ws: WebSocket | undefined, msg: ServerMessage): void {
@@ -265,6 +313,9 @@ function roomToSnapshot(room: ServerRoom): RoomSnapshot {
     deaths: p.deaths,
     damage: p.damage,
     headshots: p.headshots,
+    gunTier: p.gunTier,
+    mmr: p.mmr,
+    prestige: p.prestige,
   }));
 
   return {
@@ -289,21 +340,37 @@ function roomToSnapshot(room: ServerRoom): RoomSnapshot {
     bannedWeapons: room.settings.bannedWeapons,
     killFeed: room.killFeed.slice(-5),
     projectiles: room.projectiles,
+    kothHill: room.kothHill,
     serverTime: Date.now(),
   };
 }
 
 function defaultSettingsForMode(mode: GameMode): LobbySettings {
-  const isRespawn = mode === 'tdm' || mode === 'ffa';
+  const isRespawn = mode === 'tdm' || mode === 'ffa' || mode === 'gun-game' || mode === 'koth';
   return {
     roundsToWin: 5, // RIVALS competitive standard
-    scoreLimit: mode === 'tdm' ? 25 : 15,
-    roundTimeSec: isRespawn ? 300 : 90,
-    allowSwaps: true,
+    scoreLimit: mode === 'koth' ? 100 : mode === 'tdm' ? 25 : mode === 'gun-game' ? GUN_GAME_LADDER.length : 15,
+    roundTimeSec: mode === 'koth' ? 240 : isRespawn ? 300 : 90,
+    allowSwaps: mode !== 'gun-game',
     botFill: false,
     botDifficulty: 'skilled',
     selectedMapId: null,
     bannedWeapons: [],
+  };
+}
+
+function createInitialKothHill(arenaId: string): KothHillState {
+  const hills = getKothHillsForArena(arenaId);
+  const first = hills[0];
+  return {
+    x: first.x,
+    y: first.y,
+    z: first.z,
+    radius: first.radius,
+    owner: 'neutral',
+    contested: false,
+    rotatesInSec: 45,
+    index: 0,
   };
 }
 
@@ -314,7 +381,7 @@ function spawnPlayersForRound(room: ServerRoom): void {
   let ffaIdx = 0;
   for (const p of room.players.values()) {
     let sp = arena.spawnsBlue[0];
-    if (room.mode === 'ffa' || p.team === 'ffa') {
+    if (room.mode === 'ffa' || room.mode === 'gun-game' || p.team === 'ffa') {
       sp = arena.spawnsFfa[ffaIdx % arena.spawnsFfa.length];
       ffaIdx++;
     } else if (p.team === 'blue') {
@@ -335,8 +402,16 @@ function spawnPlayersForRound(room: ServerRoom): void {
     p.crouching = false;
     p.sliding = false;
     p.respawnAt = null;
-    p.weaponId = p.loadout.primary;
-    p.skinId = p.skins.primary;
+    if (room.mode === 'gun-game') {
+      const tier = Math.max(0, Math.min(GUN_GAME_LADDER.length - 1, p.gunTier ?? 0));
+      p.gunTier = tier;
+      p.weaponId = GUN_GAME_LADDER[tier];
+      const slot = WEAPON_MAP.get(p.weaponId)?.slot ?? 'primary';
+      p.skinId = p.skins[slot];
+    } else {
+      p.weaponId = p.loadout.primary;
+      p.skinId = p.skins.primary;
+    }
   }
 }
 
@@ -372,6 +447,9 @@ function createRoom(mode: GameMode, hostClient: ConnectedClient, isPrivate: bool
     roundReason: '',
     killFeed: [],
     projectiles: [],
+    kothHill: mode === 'koth' ? createInitialKothHill(arena.id) : null,
+    kothAccumBlue: 0,
+    kothAccumRed: 0,
     lastTickAt: Date.now(),
     lastSnapshotAt: 0,
     rewardsSent: false,
@@ -390,7 +468,7 @@ function addClientToRoom(room: ServerRoom, client: ConnectedClient, forcedTeam?:
 
   let team: TeamId = forcedTeam ?? 'blue';
   if (!forcedTeam) {
-    if (room.mode === 'ffa') {
+    if (room.mode === 'ffa' || room.mode === 'gun-game') {
       team = 'ffa';
     } else {
       let blueCount = 0;
@@ -404,7 +482,8 @@ function addClientToRoom(room: ServerRoom, client: ConnectedClient, forcedTeam?:
   }
 
   const arena = getArenaById(room.mapId);
-  const sp = team === 'red' ? arena.spawnsRed[0] : arena.spawnsBlue[0];
+  const sp = team === 'ffa' ? arena.spawnsFfa[0] : team === 'red' ? arena.spawnsRed[0] : arena.spawnsBlue[0];
+  const initWeapon = room.mode === 'gun-game' ? GUN_GAME_LADDER[0] : client.loadout.primary;
 
   const player: InternalPlayer = {
     id: client.playerId,
@@ -420,7 +499,7 @@ function addClientToRoom(room: ServerRoom, client: ConnectedClient, forcedTeam?:
     alive: true,
     crouching: false,
     sliding: false,
-    weaponId: client.loadout.primary,
+    weaponId: initWeapon,
     skinId: client.skins.primary,
     loadout: sanitizeLoadout(client.loadout),
     skins: { ...DEFAULT_SKINS, ...client.skins },
@@ -431,6 +510,9 @@ function addClientToRoom(room: ServerRoom, client: ConnectedClient, forcedTeam?:
     deaths: 0,
     damage: 0,
     headshots: 0,
+    gunTier: room.mode === 'gun-game' ? 0 : undefined,
+    mmr: client.mmr,
+    prestige: client.prestige,
     lastFireAt: {},
     disconnectedAt: null,
     respawnAt: null,
@@ -478,15 +560,53 @@ function leaveQueue(client: ConnectedClient): void {
   });
 }
 
-function tryMatchmake(mode: Exclude<GameMode, 'practice' | 'custom'>): void {
+function partyToState(party: InternalParty): PartyState {
+  return {
+    partyCode: party.partyCode,
+    leaderId: party.leaderId,
+    members: Array.from(party.members.values()),
+  };
+}
+
+function broadcastParty(party: InternalParty): void {
+  const snap = partyToState(party);
+  for (const m of party.members.keys()) {
+    sendToPlayer(m, { type: 'party:snapshot', party: snap });
+  }
+}
+
+function removePlayerFromParty(playerId: string): void {
+  const c = clientsByPlayerId.get(playerId);
+  const code = c?.partyCode;
+  if (c) c.partyCode = null;
+  if (!code) return;
+  const party = parties.get(code);
+  if (!party) return;
+  party.members.delete(playerId);
+  sendToPlayer(playerId, { type: 'party:snapshot', party: null });
+  if (party.members.size === 0) {
+    parties.delete(code);
+    return;
+  }
+  if (party.leaderId === playerId) {
+    party.leaderId = Array.from(party.members.keys())[0];
+  }
+  broadcastParty(party);
+}
+
+function tryMatchmake(mode: QueueMode): void {
   const q = queues[mode];
   const needed = QUEUE_REQUIRED[mode];
-  // Clean stale disconnected ids
   for (let i = q.length - 1; i >= 0; i--) {
     const c = clientsByPlayerId.get(q[i]);
     if (!c || c.ws.readyState !== WebSocket.OPEN) {
       q.splice(i, 1);
     }
+  }
+
+  // Sort ranked queues by MMR for balanced pairings
+  if ((mode === 'ranked-1v1' || mode === 'ranked-2v2') && q.length >= needed) {
+    q.sort((a, b) => (clientsByPlayerId.get(a)?.mmr ?? 1000) - (clientsByPlayerId.get(b)?.mmr ?? 1000));
   }
 
   while (q.length >= needed) {
@@ -498,7 +618,7 @@ function tryMatchmake(mode: Exclude<GameMode, 'practice' | 'custom'>): void {
 
     const room = createRoom(mode, matched[0], false);
     for (let i = 1; i < matched.length; i++) {
-      const team: TeamId = mode === 'ffa' ? 'ffa' : i % 2 === 1 ? 'red' : 'blue';
+      const team: TeamId = mode === 'ffa' || mode === 'gun-game' ? 'ffa' : i % 2 === 1 ? 'red' : 'blue';
       addClientToRoom(room, matched[i], team);
     }
     broadcastRoom(room, { type: 'room:snapshot', room: roomToSnapshot(room) });
@@ -507,16 +627,22 @@ function tryMatchmake(mode: Exclude<GameMode, 'practice' | 'custom'>): void {
 
 function fillBotsIfNeeded(room: ServerRoom): void {
   if (!room.settings.botFill) return;
-  const desiredPerTeam = room.mode === '1v1' ? 1 : room.mode === '2v2' ? 2 : 2;
-  if (room.mode === 'ffa') return;
+  const botNames = ['Unit-Vex', 'Unit-Koda', 'Unit-Nox', 'Unit-Pyre'];
+  let bi = 0;
+  if (room.mode === 'ffa' || room.mode === 'gun-game') {
+    while (room.players.size < 4) {
+      const id = `bot-f-${room.players.size}-${Date.now()}`;
+      room.players.set(id, makeBotPlayer(id, botNames[bi++ % botNames.length], 'ffa'));
+    }
+    return;
+  }
+  const desiredPerTeam = room.mode === '1v1' || room.mode === 'ranked-1v1' ? 1 : 2;
   let blueCount = 0;
   let redCount = 0;
   for (const p of room.players.values()) {
     if (p.team === 'blue') blueCount++;
     if (p.team === 'red') redCount++;
   }
-  const botNames = ['Unit-Vex', 'Unit-Koda', 'Unit-Nox', 'Unit-Pyre'];
-  let bi = 0;
   while (blueCount < desiredPerTeam) {
     const id = `bot-b-${blueCount}-${Date.now()}`;
     room.players.set(id, makeBotPlayer(id, botNames[bi++ % botNames.length], 'blue'));
@@ -585,11 +711,18 @@ function finalizeMapVote(room: ServerRoom): void {
   }
   const arena = getArenaById(room.mapId);
   room.suddenDeathRadius = arena.suddenDeathRadius;
+  if (room.mode === 'koth') {
+    room.kothHill = createInitialKothHill(room.mapId);
+  }
 }
 
 const WEAPON_PICK_DURATION_MS = 15000;
 
 function startWeaponPick(room: ServerRoom): void {
+  if (room.mode === 'gun-game') {
+    startCountdown(room);
+    return;
+  }
   room.phase = 'weapon-pick';
   room.phaseEndsAt = Date.now() + WEAPON_PICK_DURATION_MS;
   room.timeRemainingSec = WEAPON_PICK_DURATION_MS / 1000;
@@ -620,10 +753,12 @@ function applyDamage(
   damage: number,
   headshot: boolean,
   weaponName: string,
-  hitPoint: [number, number, number]
+  hitPoint: [number, number, number],
+  isMeleeKillCheck = false
 ): void {
   if (!target.alive || (room.phase !== 'playing' && room.phase !== 'sudden-death')) return;
-  if (room.mode !== 'ffa' && attacker.team === target.team && attacker.id !== target.id) return;
+  const isFfa = room.mode === 'ffa' || room.mode === 'gun-game';
+  if (!isFfa && attacker.team === target.team && attacker.id !== target.id) return;
 
   const actualDmg = Math.min(target.hp, Math.max(1, Math.round(damage)));
   target.hp -= actualDmg;
@@ -657,8 +792,25 @@ function applyDamage(
     if (room.killFeed.length > 8) room.killFeed.shift();
     broadcastRoom(room, { type: 'combat:kill', event: evt });
 
-    // TDM / FFA scoring and respawn
-    if (room.mode === 'tdm' || room.mode === 'ffa') {
+    if (room.mode === 'gun-game') {
+      if (attacker.id !== target.id) {
+        if (isMeleeKillCheck && (attacker.gunTier ?? 0) < GUN_GAME_LADDER.length - 1) {
+          target.gunTier = Math.max(0, (target.gunTier ?? 0) - 1);
+          target.weaponId = GUN_GAME_LADDER[target.gunTier];
+        }
+        const nextTier = (attacker.gunTier ?? 0) + 1;
+        if (nextTier >= GUN_GAME_LADDER.length) {
+          attacker.gunTier = GUN_GAME_LADDER.length;
+          finishMatch(room, 'ffa', attacker.id, `${attacker.callsign} completed all 12 Gun Game weapons!`);
+          return;
+        }
+        attacker.gunTier = nextTier;
+        attacker.weaponId = GUN_GAME_LADDER[nextTier];
+        const nextSlot = WEAPON_MAP.get(attacker.weaponId)?.slot ?? 'primary';
+        attacker.skinId = attacker.skins[nextSlot];
+      }
+      target.respawnAt = Date.now() + 2000;
+    } else if (room.mode === 'tdm' || room.mode === 'ffa' || room.mode === 'koth') {
       if (room.mode === 'tdm' && attacker.id !== target.id) {
         if (attacker.team === 'blue') room.scoreBlue++;
         else room.scoreRed++;
@@ -672,7 +824,7 @@ function applyDamage(
           return;
         }
       }
-      target.respawnAt = Date.now() + 2600;
+      target.respawnAt = Date.now() + 2400;
     } else {
       checkRoundWin(room);
     }
@@ -735,19 +887,38 @@ function finishMatch(room: ServerRoom, winnerTeam: TeamId | 'draw', winnerPlayer
   room.phase = 'match-end';
   room.phaseEndsAt = Date.now() + 60_000;
 
+  const isRanked = room.mode === 'ranked-1v1' || room.mode === 'ranked-2v2';
+  const bluePlayers = Array.from(room.players.values()).filter((pl) => pl.team === 'blue');
+  const redPlayers = Array.from(room.players.values()).filter((pl) => pl.team === 'red');
+  const avgBlueMmr = bluePlayers.length > 0 ? bluePlayers.reduce((s, p) => s + (p.mmr ?? 1000), 0) / bluePlayers.length : 1000;
+  const avgRedMmr = redPlayers.length > 0 ? redPlayers.reduce((s, p) => s + (p.mmr ?? 1000), 0) / redPlayers.length : 1000;
+
   if (!room.rewardsSent) {
     room.rewardsSent = true;
     for (const p of room.players.values()) {
       if (p.isBot || !p.connected) continue;
       let result: 'win' | 'loss' | 'draw' = 'draw';
-      if (room.mode === 'ffa') {
+      if (room.mode === 'ffa' || room.mode === 'gun-game') {
         result = winnerPlayerId === p.id ? 'win' : 'loss';
       } else if (winnerTeam !== 'draw') {
         result = p.team === winnerTeam ? 'win' : 'loss';
       }
       const { xpEarned, keysEarned } = calculateMatchRewards(room.mode, result, p.kills, p.headshots, p.damage);
-      const scoreFor = room.mode === 'ffa' ? p.kills : p.team === 'blue' ? room.scoreBlue : room.scoreRed;
-      const scoreAgainst = room.mode === 'ffa' ? room.settings.scoreLimit : p.team === 'blue' ? room.scoreRed : room.scoreBlue;
+      const scoreFor = room.mode === 'ffa' ? p.kills : room.mode === 'gun-game' ? (p.gunTier ?? p.kills) : p.team === 'blue' ? room.scoreBlue : room.scoreRed;
+      const scoreAgainst = room.mode === 'ffa' || room.mode === 'gun-game' ? room.settings.scoreLimit : p.team === 'blue' ? room.scoreRed : room.scoreBlue;
+
+      let mmrDelta: number | undefined;
+      let newMmr: number | undefined;
+      if (isRanked) {
+        const curMmr = p.mmr ?? 1000;
+        const oppMmr = p.team === 'blue' ? avgRedMmr : avgBlueMmr;
+        mmrDelta = computeRankedDelta(curMmr, oppMmr, result, p.kills, p.headshots);
+        newMmr = Math.max(0, curMmr + mmrDelta);
+        p.mmr = newMmr;
+        const c = clientsByPlayerId.get(p.id);
+        if (c) c.mmr = newMmr;
+      }
+
       sendToPlayer(p.id, {
         type: 'match:reward',
         result,
@@ -761,6 +932,8 @@ function finishMatch(room: ServerRoom, winnerTeam: TeamId | 'draw', winnerPlayer
         keysEarned,
         mapId: room.mapId,
         mode: room.mode,
+        mmrDelta,
+        newMmr,
       });
     }
   }
@@ -794,7 +967,7 @@ function detonateProjectile(room: ServerRoom, arena: ArenaSpec, proj: ActiveProj
 
     const falloff = 1 - dist / radius;
     const isSelf = target.id === proj.ownerId;
-    const isEnemy = room.mode === 'ffa' || (owner && target.team !== owner.team);
+    const isEnemy = room.mode === 'ffa' || room.mode === 'gun-game' || (owner && target.team !== owner.team);
 
     if (weapon.category === 'flash' && isEnemy) {
       sendToPlayer(target.id, { type: 'combat:blind', durationMs: Math.round((weapon.blindMs ?? 2000) * (0.45 + 0.55 * falloff)) });
@@ -830,10 +1003,12 @@ function tickBots(room: ServerRoom, arena: ArenaSpec, dt: number): void {
 
   for (const bot of room.players.values()) {
     if (!bot.isBot || !bot.alive) continue;
+    const isFfa = room.mode === 'ffa' || room.mode === 'gun-game';
     let target: InternalPlayer | null = null;
     let bestDist = Infinity;
     for (const p of room.players.values()) {
-      if (!p.alive || p.team === bot.team) continue;
+      if (!p.alive || p.id === bot.id) continue;
+      if (!isFfa && p.team === bot.team) continue;
       const d = Math.hypot(p.x - bot.x, p.z - bot.z);
       if (d < bestDist) {
         bestDist = d;
@@ -842,9 +1017,21 @@ function tickBots(room: ServerRoom, arena: ArenaSpec, dt: number): void {
     }
     if (!target) continue;
 
+    let moveTargetX = target.x;
+    let moveTargetZ = target.z;
+    let movingToHill = false;
+    if (room.mode === 'koth' && room.kothHill && bestDist > 16) {
+      moveTargetX = room.kothHill.x;
+      moveTargetZ = room.kothHill.z;
+      movingToHill = true;
+    }
+
     const dx = target.x - bot.x;
     const dz = target.z - bot.z;
     const dist = Math.hypot(dx, dz) || 1;
+    const mdx = moveTargetX - bot.x;
+    const mdz = moveTargetZ - bot.z;
+    const mdist = Math.hypot(mdx, mdz) || 1;
     bot.yaw = Math.atan2(-dx, -dz);
 
     bot.botStrafeTimer = (bot.botStrafeTimer ?? 1) - dt;
@@ -853,10 +1040,10 @@ function tickBots(room: ServerRoom, arena: ArenaSpec, dt: number): void {
       bot.botStrafeDir = Math.random() > 0.5 ? 1 : -1;
     }
 
-    const forward = dist > 10 ? 0.75 : dist < 5 ? -0.5 : 0;
-    const strafe = (bot.botStrafeDir ?? 1) * 0.7;
-    const nx = (dx / dist) * forward + (-dz / dist) * strafe;
-    const nz = (dz / dist) * forward + (dx / dist) * strafe;
+    const forward = movingToHill ? (mdist > 2.5 ? 0.9 : 0) : dist > 10 ? 0.75 : dist < 5 ? -0.5 : 0;
+    const strafe = movingToHill ? 0.25 * (bot.botStrafeDir ?? 1) : (bot.botStrafeDir ?? 1) * 0.7;
+    const nx = (mdx / mdist) * forward + (-mdz / mdist) * strafe;
+    const nz = (mdz / mdist) * forward + (mdx / mdist) * strafe;
     const candX = Math.max(-arena.halfW + 1, Math.min(arena.halfW - 1, bot.x + nx * moveSpeed * dt));
     const candZ = Math.max(-arena.halfD + 1, Math.min(arena.halfD - 1, bot.z + nz * moveSpeed * dt));
     bot.x = candX;
@@ -910,7 +1097,7 @@ function tickAllRooms(): void {
   const now = Date.now();
 
   // Broadcast live queue wait times
-  for (const mode of ['1v1', '2v2', 'tdm', 'ffa'] as const) {
+  for (const mode of QUEUE_MODES) {
     const q = queues[mode];
     const needed = QUEUE_REQUIRED[mode];
     for (let i = 0; i < q.length; i++) {
@@ -954,11 +1141,11 @@ function tickAllRooms(): void {
     } else if (room.phase === 'playing' || room.phase === 'sudden-death') {
       room.timeRemainingSec -= dt;
 
-      // Respawn dead players in TDM / FFA
-      if (room.mode === 'tdm' || room.mode === 'ffa') {
+      // Respawn dead players in TDM / FFA / Gun Game / KOTH
+      if (room.mode === 'tdm' || room.mode === 'ffa' || room.mode === 'gun-game' || room.mode === 'koth') {
         for (const p of room.players.values()) {
           if (!p.alive && p.respawnAt && now >= p.respawnAt) {
-            const list = room.mode === 'ffa' ? arena.spawnsFfa : p.team === 'blue' ? arena.spawnsBlue : arena.spawnsRed;
+            const list = room.mode === 'ffa' || room.mode === 'gun-game' ? arena.spawnsFfa : p.team === 'blue' ? arena.spawnsBlue : arena.spawnsRed;
             const sp = list[Math.floor(Math.random() * list.length)];
             p.x = sp.x; p.y = sp.y; p.z = sp.z; p.yaw = sp.yaw; p.pitch = 0;
             p.hp = MAX_PLAYER_HP; p.alive = true; p.respawnAt = null;
@@ -966,10 +1153,51 @@ function tickAllRooms(): void {
         }
       }
 
+      // King of the Hill capture & rotation logic
+      if (room.mode === 'koth' && room.kothHill) {
+        const hills = getKothHillsForArena(room.mapId);
+        room.kothHill.rotatesInSec -= dt;
+        if (room.kothHill.rotatesInSec <= 0) {
+          const nextIdx = (room.kothHill.index + 1) % hills.length;
+          const nh = hills[nextIdx];
+          room.kothHill = {
+            x: nh.x, y: nh.y, z: nh.z, radius: nh.radius,
+            owner: 'neutral', contested: false, rotatesInSec: 45, index: nextIdx,
+          };
+        }
+        let blueIn = 0;
+        let redIn = 0;
+        for (const p of room.players.values()) {
+          if (!p.alive) continue;
+          const dist = Math.hypot(p.x - room.kothHill.x, p.z - room.kothHill.z);
+          if (dist <= room.kothHill.radius && Math.abs(p.y - room.kothHill.y) < 3.5) {
+            if (p.team === 'blue') blueIn++;
+            else if (p.team === 'red') redIn++;
+          }
+        }
+        room.kothHill.contested = blueIn > 0 && redIn > 0;
+        room.kothHill.owner = room.kothHill.contested ? 'neutral' : blueIn > 0 ? 'blue' : redIn > 0 ? 'red' : 'neutral';
+        if (room.kothHill.owner === 'blue') {
+          room.kothAccumBlue += dt * (blueIn > 1 ? 1.5 : 1);
+          while (room.kothAccumBlue >= 1) { room.scoreBlue++; room.kothAccumBlue -= 1; }
+        } else if (room.kothHill.owner === 'red') {
+          room.kothAccumRed += dt * (redIn > 1 ? 1.5 : 1);
+          while (room.kothAccumRed >= 1) { room.scoreRed++; room.kothAccumRed -= 1; }
+        }
+        if (room.scoreBlue >= room.settings.scoreLimit || room.scoreRed >= room.settings.scoreLimit) {
+          finishMatch(room, room.scoreBlue >= room.scoreRed ? 'blue' : 'red', null, 'Hill control limit reached');
+        }
+      }
+
       // Sudden Death in duel modes when round timer hits 0
       if (room.timeRemainingSec <= 0) {
-        if (room.mode === 'tdm' || room.mode === 'ffa') {
-          finishMatch(room, room.scoreBlue >= room.scoreRed ? 'blue' : 'red', null, 'Match timer ended');
+        if (room.mode === 'tdm' || room.mode === 'ffa' || room.mode === 'gun-game' || room.mode === 'koth') {
+          if (room.mode === 'gun-game' || room.mode === 'ffa') {
+            const top = Array.from(room.players.values()).sort((a, b) => (b.gunTier ?? b.kills) - (a.gunTier ?? a.kills) || b.kills - a.kills)[0];
+            finishMatch(room, 'ffa', top?.id ?? null, 'Match timer ended');
+          } else {
+            finishMatch(room, room.scoreBlue === room.scoreRed ? 'draw' : room.scoreBlue > room.scoreRed ? 'blue' : 'red', null, 'Match timer ended');
+          }
         } else if (room.phase === 'playing') {
           room.phase = 'sudden-death';
           room.timeRemainingSec = 15;
@@ -1043,12 +1271,7 @@ async function main() {
     res.json({
       onlinePlayers: clientsByPlayerId.size,
       activeRooms: rooms.size,
-      queues: {
-        '1v1': queues['1v1'].length,
-        '2v2': queues['2v2'].length,
-        tdm: queues.tdm.length,
-        ffa: queues.ffa.length,
-      },
+      queues: Object.fromEntries(QUEUE_MODES.map((m) => [m, queues[m].length])),
     });
   });
 
@@ -1123,8 +1346,11 @@ async function main() {
           callsign: cleanName,
           loadout: cleanLoadout,
           skins: cleanSkins,
+          mmr: msg.mmr ?? 1000,
+          prestige: msg.prestige ?? 0,
           reconnectToken,
           roomCode: activeRoomCode ?? null,
+          partyCode: existing?.partyCode ?? null,
           queueMode: null,
           queuedAt: 0,
           lastFireAt: {},
@@ -1140,6 +1366,11 @@ async function main() {
           reconnectToken,
           activeRoomCode,
         });
+
+        if (client.partyCode) {
+          const pty = parties.get(client.partyCode);
+          if (pty) sendJson(ws, { type: 'party:snapshot', party: partyToState(pty) });
+        }
 
         if (activeRoomCode) {
           const room = rooms.get(activeRoomCode);
@@ -1259,6 +1490,134 @@ async function main() {
           }
           break;
         }
+        case 'party:create': {
+          if (client.partyCode) {
+            const cur = parties.get(client.partyCode);
+            if (cur) { sendJson(ws, { type: 'party:snapshot', party: partyToState(cur) }); break; }
+          }
+          const partyCode = genCode(parties);
+          const party: InternalParty = {
+            partyCode,
+            leaderId: client.playerId,
+            members: new Map([[client.playerId, { id: client.playerId, callsign: client.callsign, ready: true, mmr: client.mmr, prestige: client.prestige }]]),
+          };
+          parties.set(partyCode, party);
+          client.partyCode = partyCode;
+          broadcastParty(party);
+          break;
+        }
+        case 'party:join': {
+          const code = msg.partyCode.toUpperCase().trim();
+          const party = parties.get(code);
+          if (!party) {
+            sendJson(ws, { type: 'error', message: `Party ${code} was not found.` });
+            return;
+          }
+          if (party.members.size >= 4) {
+            sendJson(ws, { type: 'error', message: 'That party is full (max 4).' });
+            return;
+          }
+          if (client.partyCode && client.partyCode !== code) removePlayerFromParty(client.playerId);
+          party.members.set(client.playerId, { id: client.playerId, callsign: client.callsign, ready: true, mmr: client.mmr, prestige: client.prestige });
+          client.partyCode = code;
+          broadcastParty(party);
+          break;
+        }
+        case 'party:leave': {
+          removePlayerFromParty(client.playerId);
+          break;
+        }
+        case 'party:ready': {
+          const party = client.partyCode ? parties.get(client.partyCode) : undefined;
+          const m = party?.members.get(client.playerId);
+          if (party && m) {
+            m.ready = msg.ready;
+            broadcastParty(party);
+          }
+          break;
+        }
+        case 'party:inviteFriend': {
+          if (!client.partyCode) {
+            const partyCode = genCode(parties);
+            const party: InternalParty = {
+              partyCode,
+              leaderId: client.playerId,
+              members: new Map([[client.playerId, { id: client.playerId, callsign: client.callsign, ready: true, mmr: client.mmr, prestige: client.prestige }]]),
+            };
+            parties.set(partyCode, party);
+            client.partyCode = partyCode;
+            broadcastParty(party);
+          }
+          const target = clientsByPlayerId.get(msg.targetPlayerId);
+          if (!target) {
+            sendJson(ws, { type: 'error', message: 'Friend is currently offline.' });
+            return;
+          }
+          sendJson(target.ws, {
+            type: 'party:inviteReceived',
+            partyCode: client.partyCode,
+            fromId: client.playerId,
+            fromCallsign: client.callsign,
+          });
+          break;
+        }
+        case 'party:kick': {
+          const party = client.partyCode ? parties.get(client.partyCode) : undefined;
+          if (party && party.leaderId === client.playerId && msg.targetPlayerId !== client.playerId) {
+            removePlayerFromParty(msg.targetPlayerId);
+          }
+          break;
+        }
+        case 'party:queue': {
+          const party = client.partyCode ? parties.get(client.partyCode) : undefined;
+          if (!party || party.leaderId !== client.playerId) return;
+          const members = Array.from(party.members.keys())
+            .map((id) => clientsByPlayerId.get(id))
+            .filter((c): c is ConnectedClient => Boolean(c));
+          for (const mc of members) {
+            removePlayerFromRoom(mc.playerId);
+            leaveQueue(mc);
+            mc.queueMode = msg.mode;
+            mc.queuedAt = Date.now();
+            queues[msg.mode].push(mc.playerId);
+            sendJson(mc.ws, {
+              type: 'queue:status',
+              mode: msg.mode,
+              position: queues[msg.mode].length,
+              needed: QUEUE_REQUIRED[msg.mode],
+              elapsedSec: 0,
+            });
+          }
+          tryMatchmake(msg.mode);
+          break;
+        }
+        case 'party:createCustom': {
+          const party = client.partyCode ? parties.get(client.partyCode) : undefined;
+          const room = createRoom(msg.mode, client, true);
+          if (party) {
+            for (const id of party.members.keys()) {
+              if (id === client.playerId) continue;
+              const mc = clientsByPlayerId.get(id);
+              if (mc) addClientToRoom(room, mc);
+            }
+          }
+          break;
+        }
+        case 'friends:checkOnline': {
+          const online: Record<string, 'online' | 'in-lobby' | 'in-match'> = {};
+          for (const id of msg.ids) {
+            const c = clientsByPlayerId.get(id);
+            if (!c) continue;
+            if (c.roomCode) {
+              const r = rooms.get(c.roomCode);
+              online[id] = r && r.phase !== 'lobby' ? 'in-match' : 'in-lobby';
+            } else {
+              online[id] = 'online';
+            }
+          }
+          sendJson(ws, { type: 'friends:onlineList', online });
+          break;
+        }
         case 'lobby:start': {
           const room = client.roomCode ? rooms.get(client.roomCode) : undefined;
           if (!room || room.hostId !== client.playerId || room.phase !== 'lobby') return;
@@ -1287,7 +1646,7 @@ async function main() {
           p.pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, msg.pitch));
           p.crouching = msg.crouching;
           p.sliding = msg.sliding;
-          if (WEAPON_MAP.has(msg.weaponId)) {
+          if (room.mode !== 'gun-game' && WEAPON_MAP.has(msg.weaponId)) {
             p.weaponId = msg.weaponId;
             const slot = WEAPON_MAP.get(msg.weaponId)!.slot;
             p.skinId = p.skins[slot];
@@ -1366,7 +1725,7 @@ async function main() {
 
             for (const target of room.players.values()) {
               if (!target.alive || target.id === shooter.id) continue;
-              if (room.mode !== 'ffa' && target.team === shooter.team) continue;
+              if (room.mode !== 'ffa' && room.mode !== 'gun-game' && target.team === shooter.team) continue;
               const hit = raycastPlayerHitbox(
                 ox, oy, oz, ndx, ndy, ndz,
                 target.x, target.y, target.z, target.crouching, bestDist
@@ -1415,14 +1774,14 @@ async function main() {
 
           for (const target of room.players.values()) {
             if (!target.alive || target.id === shooter.id) continue;
-            if (room.mode !== 'ffa' && target.team === shooter.team) continue;
+            if (room.mode !== 'ffa' && room.mode !== 'gun-game' && target.team === shooter.team) continue;
             const tx = target.x - shooter.x;
             const tz = target.z - shooter.z;
             const d = Math.hypot(tx, tz);
             if (d <= mRange) {
               const dot = d > 0.01 ? (tx * ndx + tz * ndz) / d : 1;
               if (dot > 0.25) {
-                applyDamage(room, shooter, target, weapon.damage, false, weapon.name, [target.x, target.y + 1.2, target.z]);
+                applyDamage(room, shooter, target, weapon.damage, false, weapon.name, [target.x, target.y + 1.2, target.z], true);
               }
             }
           }
@@ -1485,6 +1844,15 @@ async function main() {
             p.deaths = 0;
             p.damage = 0;
             p.headshots = 0;
+            if (room.mode === 'gun-game') {
+              p.gunTier = 0;
+              p.weaponId = GUN_GAME_LADDER[0];
+            }
+          }
+          if (room.mode === 'koth') {
+            room.kothHill = createInitialKothHill(room.mapId);
+            room.kothAccumBlue = 0;
+            room.kothAccumRed = 0;
           }
           room.phase = 'voting';
           room.mapOptions = pickMapVoteOptions(room.mode, 3);
@@ -1501,6 +1869,7 @@ async function main() {
       if (!client) return;
       clientsByWs.delete(ws);
       leaveQueue(client);
+      removePlayerFromParty(client.playerId);
       if (client.roomCode) {
         const room = rooms.get(client.roomCode);
         const p = room?.players.get(client.playerId);

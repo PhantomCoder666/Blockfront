@@ -351,7 +351,7 @@ export function ShopView({
       {/* === WEAPON WRAPS TAB === */}
       {subTab === 'wraps' && (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {SKINS.filter((sk) => !sk.battlePassExclusive).map((sk) => {
+          {SKINS.filter((sk) => !sk.battlePassExclusive && !sk.masteryExclusive).map((sk) => {
             const rarity = sk.rarity ?? 'common';
             const meta = RARITY_META[rarity];
             const unlocked = sk.unlockCost === 0 || profile.unlockedSkins.includes(sk.id);

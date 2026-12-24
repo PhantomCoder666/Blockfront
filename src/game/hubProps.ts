@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import type { HubInteractPrompt, PlayerProfile } from '../shared/types';
+import { formatPrestigeBadge, getRankInfo } from '../shared/ranked';
+import type { HubInteractPrompt, LeaderboardEntry, PlayerProfile } from '../shared/types';
 import { getSkinById, getWeaponById, MAX_PLAYER_HP } from '../shared/weapons';
 import { buildCharacterRig, buildWeaponModel, type CharacterRig } from './models';
 import type { MaterialLibrary } from './textures';
@@ -89,7 +90,11 @@ function makeSignTexture(
   return tex;
 }
 
-export function drawLeaderboardCanvas(canvas: HTMLCanvasElement, profile: PlayerProfile | null) {
+export function drawLeaderboardCanvas(
+  canvas: HTMLCanvasElement,
+  profile: PlayerProfile | null,
+  leaders?: LeaderboardEntry[]
+) {
   const ctx = canvas.getContext('2d')!;
   const w = canvas.width;
   const h = canvas.height;
@@ -99,73 +104,132 @@ export function drawLeaderboardCanvas(canvas: HTMLCanvasElement, profile: Player
 
   // Gold top accent stripe
   ctx.fillStyle = '#f59e0b';
-  ctx.fillRect(0, 0, w, 18);
+  ctx.fillRect(0, 0, w, 16);
 
   ctx.textAlign = 'center';
   ctx.fillStyle = '#ffffff';
-  ctx.font = '900 58px sans-serif';
-  ctx.fillText('BLOCKFRONT CAREER WALL', w / 2, 92);
+  ctx.font = '900 52px sans-serif';
+  ctx.fillText('BLOCKFRONT RANKED & CAREER WALL', w / 2, 80);
 
   ctx.fillStyle = '#94a3b8';
-  ctx.font = '600 26px sans-serif';
-  ctx.fillText('LIVE OPERATOR STANDINGS & STATS', w / 2, 134);
+  ctx.font = '600 22px sans-serif';
+  ctx.fillText('GLOBAL TOP STANDINGS & YOUR OPERATOR RECORD', w / 2, 116);
 
-  // Divider
   ctx.fillStyle = 'rgba(255,255,255,0.14)';
-  ctx.fillRect(54, 162, w - 108, 3);
+  ctx.fillRect(48, 138, w - 96, 3);
 
   const p = profile;
+  const mmr = p?.mmr ?? 1000;
+  const rank = getRankInfo(mmr);
+  const prestigeLabel = formatPrestigeBadge(p?.prestige ?? 0);
   const wins = p?.stats.wins ?? 0;
   const losses = p?.stats.losses ?? 0;
   const elims = p?.stats.eliminations ?? 0;
   const deaths = p?.stats.deaths ?? 0;
-  const streak = p?.stats.winStreak ?? 0;
-  const bestStreak = p?.stats.bestStreak ?? 0;
   const kd = deaths > 0 ? (elims / deaths).toFixed(2) : elims.toFixed(2);
-  const hsRate = elims > 0 ? `${Math.round(((p?.stats.headshots ?? 0) / elims) * 100)}%` : '0%';
 
-  // Active player hero row
+  // Left Column: Operator Card + Stat Grid
+  const leftX = 48;
+  const leftW = leaders && leaders.length > 0 ? 450 : w - 96;
+
   ctx.fillStyle = '#1e293b';
-  ctx.fillRect(54, 190, w - 108, 120);
-  ctx.fillStyle = '#f59e0b';
-  ctx.fillRect(54, 190, 10, 120);
+  ctx.fillRect(leftX, 160, leftW, 106);
+  ctx.fillStyle = rank.color;
+  ctx.fillRect(leftX, 160, 8, 106);
 
   ctx.textAlign = 'left';
   ctx.fillStyle = '#f8fafc';
-  ctx.font = '800 44px sans-serif';
-  ctx.fillText(p?.callsign ?? 'Operator', 86, 248);
+  ctx.font = '800 34px sans-serif';
+  ctx.fillText(`${prestigeLabel ? `${prestigeLabel} ` : ''}${p?.callsign ?? 'Operator'}`, leftX + 24, 206);
 
-  ctx.fillStyle = '#38bdf8';
-  ctx.font = '700 26px sans-serif';
-  ctx.fillText(`LEVEL ${p?.level ?? 1}   ·   ${p?.keys ?? 0} KEYS   ·   STREAK: ${streak} (BEST ${bestStreak})`, 86, 288);
+  ctx.fillStyle = rank.color;
+  ctx.font = '700 22px sans-serif';
+  ctx.fillText(`${rank.label.toUpperCase()} (${mmr} MMR) · LVL ${p?.level ?? 1}`, leftX + 24, 244);
 
-  // Stat cards grid (4x1)
   const cards = [
-    { label: 'WINS / LOSSES', value: `${wins} / ${losses}`, color: '#22c55e' },
-    { label: 'ELIMINATIONS', value: `${elims}`, color: '#f8fafc' },
-    { label: 'K / D RATIO', value: kd, color: '#38bdf8' },
-    { label: 'HEADSHOT %', value: hsRate, color: '#f59e0b' },
+    { label: 'WINS / LOSSES', value: `${wins}/${losses}`, color: '#22c55e' },
+    { label: 'ELIMS', value: `${elims}`, color: '#f8fafc' },
+    { label: 'K/D', value: kd, color: '#38bdf8' },
+    { label: 'KEYS', value: `${p?.keys ?? 0}`, color: '#f59e0b' },
   ];
-  const cardW = (w - 108 - 3 * 22) / 4;
-  cards.forEach((c, idx) => {
-    const cx = 54 + idx * (cardW + 22);
+
+  if (leaders && leaders.length > 0) {
+    const cW = (leftW - 14) / 2;
+    const cH = 96;
+    cards.forEach((c, idx) => {
+      const col = idx % 2;
+      const row = Math.floor(idx / 2);
+      const cx = leftX + col * (cW + 14);
+      const cy = 282 + row * (cH + 14);
+      ctx.fillStyle = '#111827';
+      ctx.fillRect(cx, cy, cW, cH);
+      ctx.fillStyle = c.color;
+      ctx.fillRect(cx, cy, cW, 5);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '700 17px sans-serif';
+      ctx.fillText(c.label, cx + cW / 2, cy + 34);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '900 36px monospace';
+      ctx.fillText(c.value, cx + cW / 2, cy + 78);
+    });
+
+    // Right Column: Global Top 5 Leaderboard
+    const rightX = leftX + leftW + 28;
+    const rightW = w - 48 - rightX;
     ctx.fillStyle = '#111827';
-    ctx.fillRect(cx, 342, cardW, 136);
-    ctx.fillStyle = c.color;
-    ctx.fillRect(cx, 342, cardW, 6);
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#94a3b8';
-    ctx.font = '700 20px sans-serif';
-    ctx.fillText(c.label, cx + cardW / 2, 386);
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '900 48px monospace';
-    ctx.fillText(c.value, cx + cardW / 2, 448);
-  });
+    ctx.fillRect(rightX, 160, rightW, 330);
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(rightX, 160, rightW, 6);
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = '800 20px sans-serif';
+    ctx.fillText('GLOBAL TOP 5 RANKED', rightX + 18, 198);
+
+    leaders.slice(0, 5).forEach((entry, idx) => {
+      const ry = 216 + idx * 52;
+      ctx.fillStyle = idx % 2 === 0 ? 'rgba(30, 41, 59, 0.72)' : 'rgba(15, 23, 42, 0.72)';
+      ctx.fillRect(rightX + 14, ry, rightW - 28, 44);
+      const eRank = getRankInfo(entry.mmr);
+      const pTag = formatPrestigeBadge(entry.prestige);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = idx === 0 ? '#fbbf24' : '#cbd5e1';
+      ctx.font = '800 20px monospace';
+      ctx.fillText(`#${idx + 1}`, rightX + 24, ry + 29);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 20px sans-serif';
+      const label = `${pTag ? `${pTag} ` : ''}${entry.callsign}`.slice(0, 16);
+      ctx.fillText(label, rightX + 74, ry + 29);
+
+      ctx.textAlign = 'right';
+      ctx.fillStyle = eRank.color;
+      ctx.font = '800 20px monospace';
+      ctx.fillText(`${entry.mmr}`, rightX + rightW - 24, ry + 29);
+    });
+  } else {
+    const cardW = (leftW - 3 * 22) / 4;
+    cards.forEach((c, idx) => {
+      const cx = leftX + idx * (cardW + 22);
+      ctx.fillStyle = '#111827';
+      ctx.fillRect(cx, 300, cardW, 146);
+      ctx.fillStyle = c.color;
+      ctx.fillRect(cx, 300, cardW, 6);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '700 20px sans-serif';
+      ctx.fillText(c.label, cx + cardW / 2, 344);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '900 46px monospace';
+      ctx.fillText(c.value, cx + cardW / 2, 410);
+    });
+  }
 
   ctx.textAlign = 'center';
   ctx.fillStyle = '#fbbf24';
-  ctx.font = '700 28px sans-serif';
-  ctx.fillText('PRESS [E] HERE TO VIEW FULL CAREER & DAILY CHALLENGES', w / 2, 536);
+  ctx.font = '700 24px sans-serif';
+  ctx.fillText('PRESS [E] HERE TO VIEW LEADERBOARD, PRESTIGE & CHALLENGES', w / 2, 542);
 }
 
 /**

@@ -117,6 +117,68 @@ export function SettingsPanel({ settings, onChange }: SettingsPanelProps) {
           className="h-4 w-4 accent-amber-500"
         />
       </label>
+
+      <div className="border-t border-white/10 pt-3">
+        <div className="mb-1.5">Mobile Touch Controls</div>
+        <div className="grid grid-cols-3 gap-1.5">
+          {(['auto', 'on', 'off'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => update('touchControls', mode)}
+              className={`rounded border px-2 py-1.5 text-xs font-medium uppercase whitespace-nowrap shrink-0 ${
+                (settings.touchControls ?? 'auto') === mode
+                  ? 'border-amber-400 bg-amber-500/20 text-white'
+                  : 'border-white/10 bg-[#111827] text-slate-400 hover:text-white'
+              }`}
+            >
+              {mode}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <div className="mb-1 flex items-center justify-between">
+          <span>Touchpad Aim Assist</span>
+          <span className="text-[11px] text-slate-400">
+            {(settings.aimAssist ?? 'auto') === 'auto'
+              ? 'Touch Auto'
+              : settings.aimAssist === 'on'
+              ? 'Always On'
+              : 'Off'}
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5">
+          {(['auto', 'on', 'off'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => update('aimAssist', mode)}
+              className={`rounded border px-2 py-1.5 text-xs font-medium uppercase whitespace-nowrap shrink-0 ${
+                (settings.aimAssist ?? 'auto') === mode
+                  ? 'border-amber-400 bg-amber-500/20 text-white'
+                  : 'border-white/10 bg-[#111827] text-slate-400 hover:text-white'
+              }`}
+            >
+              {mode}
+            </button>
+          ))}
+        </div>
+        <p className="mt-1 text-[11px] text-slate-400">
+          Auto enables on touchscreens; pick On for laptop trackpads.
+        </p>
+      </div>
+
+      <label className="flex items-center justify-between cursor-pointer">
+        <span>Auto-Fire When Crosshair Locks Target</span>
+        <input
+          type="checkbox"
+          checked={Boolean(settings.autoFire)}
+          onChange={(e) => update('autoFire', e.target.checked)}
+          className="h-4 w-4 accent-amber-500"
+        />
+      </label>
     </div>
   );
 }

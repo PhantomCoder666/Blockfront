@@ -14,6 +14,8 @@ export class BlockfrontNetwork {
     callsign: string;
     loadout: LoadoutSelection;
     skins: SkinSelection;
+    mmr?: number;
+    prestige?: number;
   } | null = null;
   private reconnectToken: string | undefined;
   public status: 'connecting' | 'connected' | 'reconnecting' | 'disconnected' = 'disconnected';
@@ -39,6 +41,8 @@ export class BlockfrontNetwork {
     callsign: string;
     loadout: LoadoutSelection;
     skins: SkinSelection;
+    mmr?: number;
+    prestige?: number;
   }) {
     this.lastIdentify = identity;
     this.intentionalClose = false;
@@ -106,6 +110,8 @@ export class BlockfrontNetwork {
       callsign: this.lastIdentify.callsign,
       loadout: this.lastIdentify.loadout,
       skins: this.lastIdentify.skins,
+      mmr: this.lastIdentify.mmr,
+      prestige: this.lastIdentify.prestige,
       reconnectToken: this.reconnectToken,
     });
   }

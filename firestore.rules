@@ -72,6 +72,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'uid', 'callsign', 'level', 'xp', 'keys',
+          'prestige', 'mmr', 'rankedWins', 'rankedMatches', 'rankedPeakMmr', 'weaponMastery',
           'loadout', 'skins', 'unlockedWeapons', 'unlockedSkins',
           'equippedFinisher', 'unlockedFinishers',
           'equippedCharSkin', 'unlockedCharSkins',
@@ -84,11 +85,17 @@ service cloud.firestore {
         && data.level is int && data.level >= 1 && data.level <= 200
         && data.xp is int && data.xp >= 0 && data.xp <= 1000000
         && data.keys is int && data.keys >= 0 && data.keys <= 1000000
+        && (!('prestige' in data) || (data.prestige is int && data.prestige >= 0 && data.prestige <= 10))
+        && (!('mmr' in data) || (data.mmr is int && data.mmr >= 0 && data.mmr <= 10000))
+        && (!('rankedWins' in data) || (data.rankedWins is int && data.rankedWins >= 0))
+        && (!('rankedMatches' in data) || (data.rankedMatches is int && data.rankedMatches >= 0))
+        && (!('rankedPeakMmr' in data) || (data.rankedPeakMmr is int && data.rankedPeakMmr >= 0 && data.rankedPeakMmr <= 10000))
+        && (!('weaponMastery' in data) || (data.weaponMastery is map && data.weaponMastery.size() <= 48))
         && isValidLoadout(data.loadout)
         && isValidLoadout(data.skins)
         && data.unlockedWeapons is list && data.unlockedWeapons.size() > 0 && data.unlockedWeapons.size() <= 64
         && data.unlockedWeapons[0] is string
-        && data.unlockedSkins is list && data.unlockedSkins.size() > 0 && data.unlockedSkins.size() <= 30
+        && data.unlockedSkins is list && data.unlockedSkins.size() > 0 && data.unlockedSkins.size() <= 48
         && data.unlockedSkins[0] is string
         && (!('equippedFinisher' in data) || (data.equippedFinisher is string && data.equippedFinisher.size() <= 40))
         && (!('unlockedFinishers' in data) || (data.unlockedFinishers is list && data.unlockedFinishers.size() <= 30))
@@ -103,14 +110,17 @@ service cloud.firestore {
     function isValidSettings(s) {
       return s is map
         && s.keys().hasAll(['sensitivity', 'fov', 'volume', 'crosshairStyle', 'crosshairColor', 'invertY', 'showDamageNumbers'])
-        && s.keys().hasOnly(['sensitivity', 'fov', 'volume', 'crosshairStyle', 'crosshairColor', 'invertY', 'showDamageNumbers'])
+        && s.keys().hasOnly(['sensitivity', 'fov', 'volume', 'crosshairStyle', 'crosshairColor', 'invertY', 'showDamageNumbers', 'touchControls', 'autoFire', 'aimAssist'])
         && s.sensitivity is number && s.sensitivity >= 0.1 && s.sensitivity <= 4
         && s.fov is int && s.fov >= 60 && s.fov <= 105
         && s.volume is number && s.volume >= 0 && s.volume <= 1
         && s.crosshairStyle in ['cross', 'dot', 't-shape', 'bracket']
         && s.crosshairColor is string && s.crosshairColor.size() <= 12
         && s.invertY is bool
-        && s.showDamageNumbers is bool;
+        && s.showDamageNumbers is bool
+        && (!('touchControls' in s) || s.touchControls in ['auto', 'on', 'off'])
+        && (!('autoFire' in s) || s.autoFire is bool)
+        && (!('aimAssist' in s) || s.aimAssist in ['auto', 'on', 'off']);
     }
 
     function isValidPrivateAccount(data, userId) {
@@ -134,7 +144,7 @@ service cloud.firestore {
           'headshots', 'damage', 'xpEarned', 'keysEarned', 'playedAt', 'createdAt'
         ])
         && data.uid is string && data.uid == userId && isValidId(data.uid)
-        && data.mode in ['1v1', '2v2', 'practice', 'tdm', 'ffa', 'custom']
+        && data.mode in ['1v1', '2v2', 'ranked-1v1', 'ranked-2v2', 'practice', 'tdm', 'ffa', 'gun-game', 'koth', 'custom']
         && data.mapId is string && data.mapId.size() <= 40
         && data.mapName is string && data.mapName.size() <= 40
         && data.result in ['win', 'loss', 'draw']
@@ -149,7 +159,42 @@ service cloud.firestore {
         && data.playedAt is string && data.playedAt.size() <= 40;
     }
 
-    // Player Profiles (owner write, authenticated read for future leaderboards)
+    function isValidLeaderboardEntry(data, userId) {
+      return data.keys().hasAll(['uid', 'callsign', 'mmr', 'rankTier', 'prestige', 'level', 'wins', 'eliminations', 'winStreak'])
+        && data.keys().hasOnly(['uid', 'callsign', 'mmr', 'rankTier', 'prestige', 'level', 'wins', 'eliminations', 'winStreak', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.callsign is string && data.callsign.size() >= 2 && data.callsign.size() <= 20
+        && data.mmr is int && data.mmr >= 0 && data.mmr <= 10000
+        && data.rankTier is string && data.rankTier.size() <= 24
+        && data.prestige is int && data.prestige >= 0 && data.prestige <= 10
+        && data.level is int && data.level >= 1 && data.level <= 200
+        && data.wins is int && data.wins >= 0
+        && data.eliminations is int && data.eliminations >= 0
+        && data.winStreak is int && data.winStreak >= 0;
+    }
+
+    function isValidDirectoryEntry(data) {
+      return data.keys().hasAll(['uid', 'callsign'])
+        && data.keys().hasOnly(['uid', 'callsign', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.callsign is string && data.callsign.size() >= 2 && data.callsign.size() <= 20;
+    }
+
+    function isValidFriendshipCreate(data, edgeId) {
+      return data.keys().hasAll(['id', 'users', 'profiles', 'requesterId', 'addresseeId', 'status'])
+        && data.keys().hasOnly(['id', 'users', 'profiles', 'requesterId', 'addresseeId', 'status', 'createdAt', 'updatedAt'])
+        && data.id == edgeId
+        && data.users is list && data.users.size() == 2
+        && data.users[0] is string && data.users[1] is string
+        && data.profiles is map && data.profiles.size() <= 2
+        && isValidId(data.requesterId) && isValidId(data.addresseeId)
+        && data.requesterId != data.addresseeId
+        && data.requesterId in data.users
+        && data.addresseeId in data.users
+        && data.status == 'pending';
+    }
+
+    // Player Profiles (owner read/write)
     match /players/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -164,10 +209,11 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'callsign', 'level', 'xp', 'keys', 'loadout', 'skins',
-          'unlockedWeapons', 'unlockedSkins', 'equippedFinisher', 'unlockedFinishers',
-          'equippedCharSkin', 'unlockedCharSkins', 'battlePass',
-          'stats', 'challengeDay', 'challenges', 'updatedAt'
+          'callsign', 'level', 'xp', 'keys',
+          'prestige', 'mmr', 'rankedWins', 'rankedMatches', 'rankedPeakMmr', 'weaponMastery',
+          'loadout', 'skins', 'unlockedWeapons', 'unlockedSkins',
+          'equippedFinisher', 'unlockedFinishers', 'equippedCharSkin', 'unlockedCharSkins',
+          'battlePass', 'stats', 'challengeDay', 'challenges', 'updatedAt'
         ]);
       allow delete: if false;
 
@@ -202,6 +248,61 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update, delete: if false;
       }
+    }
+
+    // Global Ranked Leaderboard (owner write, authenticated ranked query read)
+    match /leaderboard/{userId} {
+      allow get: if isValidId(userId) && isSignedIn();
+      allow list: if isSignedIn() && resource.data.mmr >= 0;
+      allow create, update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidLeaderboardEntry(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Callsign Lookup Directory (direct get only — list denied to prevent scraping)
+    match /directory/{callsignKey} {
+      allow get: if isValidId(callsignKey) && isSignedIn();
+      allow list: if false;
+      allow create: if isValidId(callsignKey)
+        && callsignKey.size() >= 2 && callsignKey.size() <= 20
+        && isSignedIn()
+        && incoming().uid == request.auth.uid
+        && isValidDirectoryEntry(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(callsignKey)
+        && isSignedIn()
+        && existing().uid == request.auth.uid
+        && incoming().uid == request.auth.uid
+        && isValidDirectoryEntry(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Friendships (scoped strictly to the two participating users)
+    match /friendships/{edgeId} {
+      allow get: if isValidId(edgeId) && isSignedIn() && request.auth.uid in existing().users;
+      allow list: if isSignedIn() && request.auth.uid in resource.data.users;
+      allow create: if isValidId(edgeId)
+        && isSignedIn()
+        && request.auth.uid in incoming().users
+        && incoming().requesterId == request.auth.uid
+        && isValidFriendshipCreate(incoming(), edgeId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(edgeId)
+        && isSignedIn()
+        && request.auth.uid in existing().users
+        && existing().status == 'pending'
+        && request.auth.uid == existing().addresseeId
+        && incoming().status == 'accepted'
+        && incoming().users == existing().users
+        && incoming().requesterId == existing().requesterId
+        && incoming().addresseeId == existing().addresseeId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'profiles', 'updatedAt']);
+      allow delete: if isValidId(edgeId) && isSignedIn() && request.auth.uid in existing().users;
     }
   }
 }

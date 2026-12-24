@@ -10,13 +10,6 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/ws", "/api/*"]
   },
-  "containers": [
-    {
-      "class_name": "BlockfrontServer",
-      "image": "./Dockerfile",
-      "max_instances": 1
-    }
-  ],
   "durable_objects": {
     "bindings": [
       {

@@ -112,6 +112,7 @@ export interface SkinSpec {
   pattern: 'solid' | 'stripe' | 'camo' | 'carbon' | 'hazard' | 'anodized';
   unlockNote: string;
   rarity?: SkinRarity;
+  battlePassExclusive?: boolean;
 }
 
 export interface CharacterSkinSpec {
@@ -260,6 +261,43 @@ export interface DailyChallenge {
   claimed: boolean;
 }
 
+export interface WeeklyMission {
+  id: string;
+  title: string;
+  description: string;
+  metric: 'eliminations' | 'headshots' | 'wins' | 'matches' | 'damage' | 'rounds';
+  target: number;
+  progress: number;
+  rewardBpXp: number;
+  rewardKeys: number;
+  claimed: boolean;
+}
+
+export interface BattlePassReward {
+  kind: 'keys' | 'xp' | 'skin' | 'char-skin' | 'finisher';
+  label: string;
+  amount?: number;
+  itemId?: string;
+  rarity: SkinRarity;
+}
+
+export interface BattlePassTier {
+  tier: number;
+  xpRequired: number;
+  free: BattlePassReward;
+  premium: BattlePassReward;
+}
+
+export interface BattlePassState {
+  seasonId: string;
+  xp: number;
+  premium: boolean;
+  claimedFree: number[];
+  claimedPremium: number[];
+  weekKey: string;
+  weeklyMissions: WeeklyMission[];
+}
+
 export interface PlayerProfile {
   uid: string;
   callsign: string;
@@ -274,6 +312,7 @@ export interface PlayerProfile {
   unlockedFinishers?: string[];
   equippedCharSkin?: string;
   unlockedCharSkins?: string[];
+  battlePass?: BattlePassState;
   stats: PlayerStats;
   challengeDay: string;
   challenges: DailyChallenge[];

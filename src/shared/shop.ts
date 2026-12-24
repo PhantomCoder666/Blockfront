@@ -132,6 +132,8 @@ export function getCharacterSkinById(id?: string): CharacterSkinSpec {
   return (id && CHARACTER_SKIN_MAP.get(id)) || CHARACTER_SKINS[0];
 }
 
+const CRATE_SKIN_IDS = SKINS.filter((s) => !s.battlePassExclusive).map((s) => s.id);
+
 export const WEAPON_CASES: CaseSpec[] = [
   {
     id: 'tactical-crate',
@@ -141,7 +143,7 @@ export const WEAPON_CASES: CaseSpec[] = [
     accentHex: '#38bdf8',
     bodyHex: '#1e293b',
     odds: { common: 50, rare: 34, epic: 13, mythic: 3 },
-    poolIds: SKINS.map((s) => s.id),
+    poolIds: CRATE_SKIN_IDS,
   },
   {
     id: 'neon-vault-case',
@@ -151,7 +153,7 @@ export const WEAPON_CASES: CaseSpec[] = [
     accentHex: '#c084fc',
     bodyHex: '#2e1065',
     odds: { common: 18, rare: 42, epic: 31, mythic: 9 },
-    poolIds: SKINS.map((s) => s.id),
+    poolIds: CRATE_SKIN_IDS,
   },
   {
     id: 'champion-gold-case',
@@ -161,7 +163,7 @@ export const WEAPON_CASES: CaseSpec[] = [
     accentHex: '#fbbf24',
     bodyHex: '#451a03',
     odds: { common: 0, rare: 26, epic: 50, mythic: 24 },
-    poolIds: SKINS.map((s) => s.id),
+    poolIds: CRATE_SKIN_IDS,
   },
 ];
 
@@ -178,8 +180,9 @@ export function rollCaseDrop(caseSpec: CaseSpec): SkinSpec {
   else targetRarity = 'mythic';
 
   const pool = SKINS.filter(
-    (s) => caseSpec.poolIds.includes(s.id) && (s.rarity ?? 'common') === targetRarity
+    (s) => !s.battlePassExclusive && caseSpec.poolIds.includes(s.id) && (s.rarity ?? 'common') === targetRarity
   );
-  const finalPool = pool.length > 0 ? pool : SKINS;
+  const nonExclusive = SKINS.filter((s) => !s.battlePassExclusive);
+  const finalPool = pool.length > 0 ? pool : nonExclusive;
   return finalPool[Math.floor(Math.random() * finalPool.length)];
 }

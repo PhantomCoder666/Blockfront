@@ -54,8 +54,9 @@ export class BlockfrontNetwork {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    const configuredUrl = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/ws`;
+    const url = configuredUrl || `${proto}//${window.location.host}/ws`;
     this.setStatus(this.reconnectToken ? 'reconnecting' : 'connecting');
 
     try {

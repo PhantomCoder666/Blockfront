@@ -26,6 +26,12 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
+  BP_MAX_TIER,
+  BP_MAX_XP,
+  currentWeekKey,
+  ensureBattlePassState,
+} from '../shared/battlePass';
+import {
   createDefaultProfile,
   DEFAULT_SETTINGS,
   generateDailyChallenges,
@@ -151,6 +157,24 @@ function clampProfilePayload(p: PlayerProfile) {
     unlockedFinishers: Array.from(new Set(p.unlockedFinishers ?? ['prism-shatter'])).slice(0, 30),
     equippedCharSkin: String(p.equippedCharSkin ?? 'slate-tactician').slice(0, 40),
     unlockedCharSkins: Array.from(new Set(p.unlockedCharSkins ?? ['slate-tactician'])).slice(0, 30),
+    battlePass: (() => {
+      const bp = ensureBattlePassState(p.battlePass);
+      return {
+        seasonId: String(bp.seasonId).slice(0, 40),
+        xp: Math.max(0, Math.min(BP_MAX_XP, Math.floor(bp.xp))),
+        premium: Boolean(bp.premium),
+        claimedFree: Array.from(new Set(bp.claimedFree))
+          .map((n) => Math.floor(n))
+          .filter((n) => n >= 1 && n <= BP_MAX_TIER)
+          .slice(0, 30),
+        claimedPremium: Array.from(new Set(bp.claimedPremium))
+          .map((n) => Math.floor(n))
+          .filter((n) => n >= 1 && n <= BP_MAX_TIER)
+          .slice(0, 30),
+        weekKey: String(bp.weekKey).slice(0, 16),
+        weeklyMissions: bp.weeklyMissions.slice(0, 8),
+      };
+    })(),
     stats: {
       wins: Math.max(0, Math.floor(p.stats.wins)),
       losses: Math.max(0, Math.floor(p.stats.losses)),
@@ -175,21 +199,33 @@ export async function loadOrCreateProfile(user: User, preferredCallsign?: string
     if (snap.exists()) {
       const raw = snap.data() as PlayerProfile;
       const day = todayKey();
+      const wk = currentWeekKey();
       let profile: PlayerProfile = {
         ...createDefaultProfile(user.uid, raw.callsign || user.displayName || 'Operator'),
         ...raw,
         uid: user.uid,
         isGuest: false,
       };
+      const patch: Record<string, unknown> = {};
       if (profile.challengeDay !== day) {
         profile = {
           ...profile,
           challengeDay: day,
           challenges: generateDailyChallenges(day),
         };
+        patch.challengeDay = day;
+        patch.challenges = profile.challenges;
+      }
+      if (!raw.battlePass || raw.battlePass.weekKey !== wk || raw.battlePass.seasonId !== 'season-1-neon-breach') {
+        profile = {
+          ...profile,
+          battlePass: ensureBattlePassState(raw.battlePass),
+        };
+        patch.battlePass = profile.battlePass;
+      }
+      if (Object.keys(patch).length > 0) {
         await updateDoc(ref, {
-          challengeDay: day,
-          challenges: profile.challenges,
+          ...patch,
           updatedAt: serverTimestamp(),
         });
       }

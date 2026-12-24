@@ -1,3 +1,4 @@
+import { createDefaultBattlePass } from './battlePass';
 import type { DailyChallenge, GameMode, PlayerProfile, PlayerSettings } from './types';
 import { DEFAULT_LOADOUT, DEFAULT_SKINS } from './weapons';
 
@@ -145,6 +146,7 @@ export function createDefaultProfile(uid: string, callsign: string, isGuest = fa
     },
     challengeDay: day,
     challenges: generateDailyChallenges(day),
+    battlePass: createDefaultBattlePass(),
     isGuest,
   };
 }

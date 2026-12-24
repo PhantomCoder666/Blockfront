@@ -200,13 +200,17 @@ export function LoadoutArmory({
             <div className="mb-3 text-sm font-semibold text-white">Wraps for {slot}</div>
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
               {SKINS.map((sk) => {
-                const unlocked = profile.unlockedSkins.includes(sk.id) || sk.unlockCost === 0;
+                const isExclusive = Boolean(sk.battlePassExclusive);
+                const unlocked = profile.unlockedSkins.includes(sk.id) || (!isExclusive && sk.unlockCost === 0);
                 const equipped = equippedSkinId === sk.id;
                 return (
                   <button
                     key={sk.id}
-                    onClick={() => (unlocked ? onEquipSkin(slot, sk.id) : onUnlockSkin(sk.id, sk.unlockCost))}
-                    disabled={!unlocked && profile.keys < sk.unlockCost}
+                    onClick={() => {
+                      if (unlocked) onEquipSkin(slot, sk.id);
+                      else if (!isExclusive) onUnlockSkin(sk.id, sk.unlockCost);
+                    }}
+                    disabled={!unlocked && (isExclusive || profile.keys < sk.unlockCost)}
                     className={`flex items-center gap-2.5 rounded border p-2.5 text-left transition-colors ${
                       equipped
                         ? 'border-amber-400 bg-[#1e293b]'
@@ -224,7 +228,7 @@ export function LoadoutArmory({
                     <div className="min-w-0">
                       <div className="truncate text-xs font-semibold text-white">{sk.name}</div>
                       <div className="font-mono-nums text-[11px] text-slate-400">
-                        {equipped ? 'Active' : unlocked ? 'Equip' : `${sk.unlockCost} Keys`}
+                        {equipped ? 'Active' : unlocked ? 'Equip' : isExclusive ? 'Season 1 Pass' : `${sk.unlockCost} Keys`}
                       </div>
                     </div>
                   </button>

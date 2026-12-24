@@ -51,6 +51,19 @@ service cloud.firestore {
         && s.bestStreak is int && s.bestStreak >= 0;
     }
 
+    function isValidBattlePass(b) {
+      return b is map
+        && b.keys().hasAll(['seasonId', 'xp', 'premium', 'claimedFree', 'claimedPremium', 'weekKey', 'weeklyMissions'])
+        && b.keys().hasOnly(['seasonId', 'xp', 'premium', 'claimedFree', 'claimedPremium', 'weekKey', 'weeklyMissions'])
+        && b.seasonId is string && b.seasonId.size() <= 40
+        && b.xp is int && b.xp >= 0 && b.xp <= 200000
+        && b.premium is bool
+        && b.claimedFree is list && b.claimedFree.size() <= 30
+        && b.claimedPremium is list && b.claimedPremium.size() <= 30
+        && b.weekKey is string && b.weekKey.size() <= 16
+        && b.weeklyMissions is list && b.weeklyMissions.size() <= 8;
+    }
+
     function isValidPlayerProfile(data, userId) {
       return data.keys().hasAll([
           'uid', 'callsign', 'level', 'xp', 'keys',
@@ -62,6 +75,7 @@ service cloud.firestore {
           'loadout', 'skins', 'unlockedWeapons', 'unlockedSkins',
           'equippedFinisher', 'unlockedFinishers',
           'equippedCharSkin', 'unlockedCharSkins',
+          'battlePass',
           'stats', 'challengeDay', 'challenges', 'createdAt', 'updatedAt'
         ])
         && data.uid is string && data.uid == userId && isValidId(data.uid)
@@ -80,6 +94,7 @@ service cloud.firestore {
         && (!('unlockedFinishers' in data) || (data.unlockedFinishers is list && data.unlockedFinishers.size() <= 30))
         && (!('equippedCharSkin' in data) || (data.equippedCharSkin is string && data.equippedCharSkin.size() <= 40))
         && (!('unlockedCharSkins' in data) || (data.unlockedCharSkins is list && data.unlockedCharSkins.size() <= 30))
+        && (!('battlePass' in data) || isValidBattlePass(data.battlePass))
         && isValidStats(data.stats)
         && data.challengeDay is string && data.challengeDay.size() <= 12
         && data.challenges is list && data.challenges.size() <= 5;
@@ -151,7 +166,7 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'callsign', 'level', 'xp', 'keys', 'loadout', 'skins',
           'unlockedWeapons', 'unlockedSkins', 'equippedFinisher', 'unlockedFinishers',
-          'equippedCharSkin', 'unlockedCharSkins',
+          'equippedCharSkin', 'unlockedCharSkins', 'battlePass',
           'stats', 'challengeDay', 'challenges', 'updatedAt'
         ]);
       allow delete: if false;

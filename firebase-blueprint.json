@@ -64,6 +64,10 @@
           "type": "array",
           "description": "Bounded list of unlocked character skin IDs (max 30)."
         },
+        "battlePass": {
+          "type": "object",
+          "description": "Seasonal Battle Pass progress, premium status, claimed free/premium tiers, and weekly missions."
+        },
         "stats": {
           "type": "object",
           "description": "Aggregate match statistics."

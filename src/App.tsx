@@ -1,5 +1,6 @@
 import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AuthModal } from './components/AuthModal';
+import { BattlePassView } from './components/BattlePassView';
 import { CareerView } from './components/CareerView';
 import { HubHud } from './components/HubHud';
 import { LoadoutArmory } from './components/LoadoutArmory';
@@ -31,7 +32,19 @@ import {
   todayKey,
   updateChallengesAfterMatch,
 } from './shared/progression';
+import {
+  BATTLE_PASS_TIERS,
+  BP_MAX_XP,
+  BP_PREMIUM_COST,
+  calculateMatchBpXp,
+  countClaimableBattlePassItems,
+  ensureBattlePassState,
+  getBattlePassTierInfo,
+  updateWeeklyMissionsAfterMatch,
+} from './shared/battlePass';
+import { RARITY_META } from './shared/shop';
 import type {
+  BattlePassReward,
   BotDifficulty,
   CaseSpec,
   GameMode,
@@ -49,7 +62,7 @@ import type {
 } from './shared/types';
 import { DEFAULT_LOADOUT, DEFAULT_SKINS, MAX_PLAYER_HP } from './shared/weapons';
 
-type TabId = 'play' | 'loadout' | 'shop' | 'maps' | 'career';
+type TabId = 'play' | 'loadout' | 'shop' | 'pass' | 'maps' | 'career';
 
 const GUEST_STORAGE_KEY = 'blockfront_guest_profile_v1';
 const SETTINGS_STORAGE_KEY = 'blockfront_settings_v1';
@@ -65,6 +78,7 @@ function loadGuestProfile(): PlayerProfile {
           parsed.challengeDay = day;
           parsed.challenges = generateDailyChallenges(day);
         }
+        parsed.battlePass = ensureBattlePassState(parsed.battlePass);
         return { ...parsed, isGuest: true };
       }
     }
@@ -244,6 +258,24 @@ function BlockfrontApp() {
       const cur = profileRef.current;
       const { level, xp, leveledUp } = applyXpGain(cur.level, cur.xp, res.xpEarned);
       const streak = res.result === 'win' ? cur.stats.winStreak + 1 : 0;
+      const prevBp = ensureBattlePassState(cur.battlePass);
+      const prevTier = getBattlePassTierInfo(prevBp.xp).unlockedTier;
+      const gainedBpXp = calculateMatchBpXp(res.mode, res.result, res.eliminations, res.headshots, res.damage);
+      const nextBpXp = Math.min(BP_MAX_XP, prevBp.xp + gainedBpXp);
+      const nextTier = getBattlePassTierInfo(nextBpXp).unlockedTier;
+      const nextBp = {
+        ...prevBp,
+        xp: nextBpXp,
+        weeklyMissions: updateWeeklyMissionsAfterMatch(prevBp.weeklyMissions, {
+          eliminations: res.eliminations,
+          headshots: res.headshots,
+          wins: res.result === 'win' ? 1 : 0,
+          matches: 1,
+          damage: res.damage,
+          rounds: res.scoreFor,
+        }),
+      };
+
       const updated: PlayerProfile = {
         ...cur,
         level,
@@ -267,6 +299,7 @@ function BlockfrontApp() {
           matches: 1,
           damage: res.damage,
         }),
+        battlePass: nextBp,
       };
       persistProfile(updated);
 
@@ -290,7 +323,9 @@ function BlockfrontApp() {
       if (!updated.isGuest) {
         saveMatchRecord(updated.uid, record).catch((err) => console.error('Match log error:', err));
       }
-      if (leveledUp) {
+      if (nextTier > prevTier) {
+        notify(`Battle Pass Tier ${nextTier} unlocked! (+${gainedBpXp} BP XP)`);
+      } else if (leveledUp) {
         notify(`Level Up! You reached Level ${level}.`);
       }
     },
@@ -595,6 +630,145 @@ function BlockfrontApp() {
     notify('Wrap applied to all weapon slots.');
   };
 
+  const applyBpReward = (base: PlayerProfile, reward: BattlePassReward): { next: PlayerProfile; note: string } => {
+    const refund = RARITY_META[reward.rarity].refundKeys;
+    if (reward.kind === 'keys') {
+      const amt = reward.amount ?? 0;
+      return { next: { ...base, keys: base.keys + amt }, note: `+${amt} Block Keys` };
+    }
+    if (reward.kind === 'xp') {
+      const amt = reward.amount ?? 0;
+      const { level, xp } = applyXpGain(base.level, base.xp, amt);
+      return { next: { ...base, level, xp }, note: `+${amt} Player XP` };
+    }
+    if (reward.kind === 'skin' && reward.itemId) {
+      if (base.unlockedSkins.includes(reward.itemId)) {
+        return { next: { ...base, keys: base.keys + refund }, note: `${reward.label} owned (+${refund} Keys)` };
+      }
+      return {
+        next: { ...base, unlockedSkins: [...base.unlockedSkins, reward.itemId] },
+        note: `${reward.label} wrap unlocked`,
+      };
+    }
+    if (reward.kind === 'char-skin' && reward.itemId) {
+      const unlocked = base.unlockedCharSkins ?? ['slate-tactician'];
+      if (unlocked.includes(reward.itemId)) {
+        return { next: { ...base, keys: base.keys + refund }, note: `${reward.label} owned (+${refund} Keys)` };
+      }
+      return {
+        next: { ...base, unlockedCharSkins: [...unlocked, reward.itemId] },
+        note: `${reward.label} operator unlocked`,
+      };
+    }
+    if (reward.kind === 'finisher' && reward.itemId) {
+      const unlocked = base.unlockedFinishers ?? ['prism-shatter'];
+      if (unlocked.includes(reward.itemId)) {
+        return { next: { ...base, keys: base.keys + refund }, note: `${reward.label} owned (+${refund} Keys)` };
+      }
+      return {
+        next: { ...base, unlockedFinishers: [...unlocked, reward.itemId] },
+        note: `${reward.label} finisher unlocked`,
+      };
+    }
+    return { next: base, note: reward.label };
+  };
+
+  const handleUnlockBattlePassPremium = () => {
+    const cur = profileRef.current;
+    const bp = ensureBattlePassState(cur.battlePass);
+    if (bp.premium || cur.keys < BP_PREMIUM_COST) return;
+    persistProfile({
+      ...cur,
+      keys: cur.keys - BP_PREMIUM_COST,
+      battlePass: { ...bp, premium: true },
+    });
+    notify('Season 1 Premium Battle Pass unlocked!');
+  };
+
+  const handleClaimTierReward = (tierNum: number, track: 'free' | 'premium') => {
+    const cur = profileRef.current;
+    const bp = ensureBattlePassState(cur.battlePass);
+    const { unlockedTier } = getBattlePassTierInfo(bp.xp);
+    if (tierNum < 1 || tierNum > unlockedTier) return;
+    const tierSpec = BATTLE_PASS_TIERS.find((t) => t.tier === tierNum);
+    if (!tierSpec) return;
+
+    if (track === 'free') {
+      if (bp.claimedFree.includes(tierNum)) return;
+      const applied = applyBpReward(cur, tierSpec.free);
+      persistProfile({
+        ...applied.next,
+        battlePass: { ...bp, claimedFree: [...bp.claimedFree, tierNum] },
+      });
+      notify(`Tier ${tierNum} claimed: ${applied.note}!`);
+    } else {
+      if (!bp.premium || bp.claimedPremium.includes(tierNum)) return;
+      const applied = applyBpReward(cur, tierSpec.premium);
+      persistProfile({
+        ...applied.next,
+        battlePass: { ...bp, claimedPremium: [...bp.claimedPremium, tierNum] },
+      });
+      notify(`Premium Tier ${tierNum} claimed: ${applied.note}!`);
+    }
+  };
+
+  const handleClaimAllBattlePassRewards = () => {
+    const cur = profileRef.current;
+    const bp = ensureBattlePassState(cur.battlePass);
+    const { unlockedTier } = getBattlePassTierInfo(bp.xp);
+    let nextProfile = cur;
+    const nextClaimedFree = [...bp.claimedFree];
+    const nextClaimedPremium = [...bp.claimedPremium];
+    let claimedCount = 0;
+
+    for (const tierSpec of BATTLE_PASS_TIERS) {
+      if (tierSpec.tier > unlockedTier) break;
+      if (!nextClaimedFree.includes(tierSpec.tier)) {
+        nextProfile = applyBpReward(nextProfile, tierSpec.free).next;
+        nextClaimedFree.push(tierSpec.tier);
+        claimedCount += 1;
+      }
+      if (bp.premium && !nextClaimedPremium.includes(tierSpec.tier)) {
+        nextProfile = applyBpReward(nextProfile, tierSpec.premium).next;
+        nextClaimedPremium.push(tierSpec.tier);
+        claimedCount += 1;
+      }
+    }
+
+    if (claimedCount === 0) return;
+    persistProfile({
+      ...nextProfile,
+      battlePass: { ...bp, claimedFree: nextClaimedFree, claimedPremium: nextClaimedPremium },
+    });
+    notify(`Claimed ${claimedCount} Battle Pass reward${claimedCount === 1 ? '' : 's'}!`);
+  };
+
+  const handleClaimWeeklyMission = (missionId: string) => {
+    const cur = profileRef.current;
+    const bp = ensureBattlePassState(cur.battlePass);
+    const mission = bp.weeklyMissions.find((m) => m.id === missionId);
+    if (!mission || mission.claimed || mission.progress < mission.target) return;
+
+    const prevTier = getBattlePassTierInfo(bp.xp).unlockedTier;
+    const nextXp = Math.min(BP_MAX_XP, bp.xp + mission.rewardBpXp);
+    const nextTier = getBattlePassTierInfo(nextXp).unlockedTier;
+
+    persistProfile({
+      ...cur,
+      keys: cur.keys + mission.rewardKeys,
+      battlePass: {
+        ...bp,
+        xp: nextXp,
+        weeklyMissions: bp.weeklyMissions.map((m) => (m.id === missionId ? { ...m, claimed: true } : m)),
+      },
+    });
+    if (nextTier > prevTier) {
+      notify(`Mission claimed! +${mission.rewardBpXp} BP XP, +${mission.rewardKeys} Keys — Reached Tier ${nextTier}!`);
+    } else {
+      notify(`Mission claimed! +${mission.rewardBpXp} BP XP and +${mission.rewardKeys} Block Keys.`);
+    }
+  };
+
   const handleEquipCharSkin = (charSkinId: string) => {
     const cur = profileRef.current;
     persistProfile({
@@ -799,21 +973,30 @@ function BlockfrontApp() {
                 { id: 'play', label: 'Play' },
                 { id: 'loadout', label: 'Loadout' },
                 { id: 'shop', label: 'Shop' },
+                { id: 'pass', label: 'Pass' },
                 { id: 'maps', label: 'Maps' },
                 { id: 'career', label: 'Career' },
-              ] as const).map((item) => (
-                <button
-                  key={item.id}
-                  onClick={() => setTab(item.id)}
-                  className={`pb-0.5 transition-colors whitespace-nowrap shrink-0 ${
-                    tab === item.id
-                      ? 'text-white border-b-2 border-amber-400'
-                      : 'hover:text-white'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
+              ] as const).map((item) => {
+                const passBadge = item.id === 'pass' ? countClaimableBattlePassItems(profile.battlePass).total : 0;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => setTab(item.id)}
+                    className={`flex items-center gap-1.5 pb-0.5 transition-colors whitespace-nowrap shrink-0 ${
+                      tab === item.id
+                        ? 'text-white border-b-2 border-amber-400'
+                        : 'hover:text-white'
+                    }`}
+                  >
+                    {item.label}
+                    {passBadge > 0 && (
+                      <span className="rounded-full bg-amber-400 px-1.5 py-0.5 font-mono-nums text-[10px] leading-none font-black text-slate-950">
+                        {passBadge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </nav>
 
             <div className="flex items-center shrink-0">
@@ -837,15 +1020,21 @@ function BlockfrontApp() {
 
           {/* Mobile Nav */}
           <div className="relative z-10 flex md:hidden items-center justify-around border-b border-white/10 bg-[#0b1120]/95 px-2 py-2 text-xs font-medium">
-            {(['play', 'loadout', 'shop', 'maps', 'career'] as TabId[]).map((id) => (
-              <button
-                key={id}
-                onClick={() => setTab(id)}
-                className={`px-3 py-1 capitalize ${tab === id ? 'text-amber-400 font-bold' : 'text-slate-300'}`}
-              >
-                {id}
-              </button>
-            ))}
+            {(['play', 'loadout', 'shop', 'pass', 'maps', 'career'] as TabId[]).map((id) => {
+              const passBadge = id === 'pass' ? countClaimableBattlePassItems(profile.battlePass).total : 0;
+              return (
+                <button
+                  key={id}
+                  onClick={() => setTab(id)}
+                  className={`flex items-center gap-1 px-2 py-1 capitalize ${tab === id ? 'text-amber-400 font-bold' : 'text-slate-300'}`}
+                >
+                  {id}
+                  {passBadge > 0 && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                  )}
+                </button>
+              );
+            })}
           </div>
 
           {/* Main Content Area */}
@@ -1051,6 +1240,17 @@ function BlockfrontApp() {
                 onUnlockCharSkin={handleUnlockCharSkin}
                 onEquipCharSkin={handleEquipCharSkin}
                 onCaseOpened={handleCaseOpened}
+              />
+            )}
+
+            {tab === 'pass' && (
+              <BattlePassView
+                profile={profile}
+                onUnlockPremium={handleUnlockBattlePassPremium}
+                onClaimTierReward={handleClaimTierReward}
+                onClaimAllRewards={handleClaimAllBattlePassRewards}
+                onClaimWeeklyMission={handleClaimWeeklyMission}
+                onEquipSkinAllSlots={handleEquipSkinAllSlots}
               />
             )}
 

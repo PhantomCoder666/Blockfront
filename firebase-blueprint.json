@@ -1,0 +1,183 @@
+{
+  "entities": {
+    "PlayerProfile": {
+      "title": "PlayerProfile",
+      "description": "Public Blockfront player profile, progression, loadout, unlocked items, stats, and daily challenges.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the player."
+        },
+        "callsign": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 20,
+          "pattern": "^[a-zA-Z0-9_\\- ]{2,20}$",
+          "description": "Player display callsign shown in lobbies and matches."
+        },
+        "level": {
+          "type": "integer",
+          "description": "Player progression level (1-200)."
+        },
+        "xp": {
+          "type": "integer",
+          "description": "Current XP toward the next level."
+        },
+        "keys": {
+          "type": "integer",
+          "description": "Earned Block Keys currency balance."
+        },
+        "loadout": {
+          "type": "object",
+          "description": "Selected primary, secondary, melee, and utility weapon IDs."
+        },
+        "skins": {
+          "type": "object",
+          "description": "Equipped wrap/skin ID per weapon slot."
+        },
+        "unlockedWeapons": {
+          "type": "array",
+          "description": "Bounded list of unlocked weapon IDs (max 64)."
+        },
+        "unlockedSkins": {
+          "type": "array",
+          "description": "Bounded list of unlocked skin IDs (max 30)."
+        },
+        "equippedFinisher": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Equipped elimination finisher ID."
+        },
+        "unlockedFinishers": {
+          "type": "array",
+          "description": "Bounded list of unlocked finisher IDs (max 30)."
+        },
+        "equippedCharSkin": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Equipped operator character skin ID."
+        },
+        "unlockedCharSkins": {
+          "type": "array",
+          "description": "Bounded list of unlocked character skin IDs (max 30)."
+        },
+        "stats": {
+          "type": "object",
+          "description": "Aggregate match statistics."
+        },
+        "challengeDay": {
+          "type": "string",
+          "maxLength": 12,
+          "description": "ISO date key for active daily challenges."
+        },
+        "challenges": {
+          "type": "array",
+          "description": "Current day daily challenges (max 5)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "callsign", "level", "xp", "keys", "loadout", "skins", "unlockedWeapons", "unlockedSkins", "stats", "challengeDay", "challenges"]
+    },
+    "PrivateAccount": {
+      "title": "PrivateAccount",
+      "description": "Owner-isolated private account email, provider info, and control preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "provider": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "settings": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "provider", "settings"]
+    },
+    "MatchRecord": {
+      "title": "MatchRecord",
+      "description": "Completed match summary stored under the player's history subcollection.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["1v1", "2v2", "practice", "tdm", "ffa", "custom"]
+        },
+        "mapId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "mapName": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "result": {
+          "type": "string",
+          "enum": ["win", "loss", "draw"]
+        },
+        "scoreFor": { "type": "integer" },
+        "scoreAgainst": { "type": "integer" },
+        "eliminations": { "type": "integer" },
+        "deaths": { "type": "integer" },
+        "headshots": { "type": "integer" },
+        "damage": { "type": "integer" },
+        "xpEarned": { "type": "integer" },
+        "keysEarned": { "type": "integer" },
+        "playedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "mode", "mapId", "mapName", "result", "scoreFor", "scoreAgainst", "eliminations", "deaths", "headshots", "damage", "xpEarned", "keysEarned", "playedAt"]
+    }
+  },
+  "firestore": {
+    "/players/{userId}": {
+      "schema": { "$ref": "#/entities/PlayerProfile" },
+      "description": "Public Blockfront player progression and loadout profiles."
+    },
+    "/players/{userId}/private/account": {
+      "schema": { "$ref": "#/entities/PrivateAccount" },
+      "description": "Isolated private email and control settings strictly readable by the account owner."
+    },
+    "/players/{userId}/matches/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchRecord" },
+      "description": "Player match history entries ordered by createdAt."
+    }
+  }
+}

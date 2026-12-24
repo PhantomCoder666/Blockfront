@@ -1,0 +1,6 @@
+{
+  "name": "Blockfront",
+  "description": "Fast-paced 3D competitive browser FPS featuring 1v1 and 2v2 duels, smart bot practice, 14 original weapons, 7 arenas, real-time multiplayer, and progression.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

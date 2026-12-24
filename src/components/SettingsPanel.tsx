@@ -143,14 +143,18 @@ export function SettingsPanel({ settings, onChange }: SettingsPanelProps) {
           <span>Touchpad Aim Assist</span>
           <span className="text-[11px] text-slate-400">
             {(settings.aimAssist ?? 'auto') === 'auto'
-              ? 'Touch Auto'
+              ? 'Touch Only'
               : settings.aimAssist === 'on'
-              ? 'Always On'
+              ? 'Trackpad + Touch'
               : 'Off'}
           </span>
         </div>
         <div className="grid grid-cols-3 gap-1.5">
-          {(['auto', 'on', 'off'] as const).map((mode) => (
+          {([
+            { mode: 'auto', label: 'Touch' },
+            { mode: 'on', label: 'All' },
+            { mode: 'off', label: 'Off' },
+          ] as const).map(({ mode, label }) => (
             <button
               key={mode}
               type="button"
@@ -161,12 +165,12 @@ export function SettingsPanel({ settings, onChange }: SettingsPanelProps) {
                   : 'border-white/10 bg-[#111827] text-slate-400 hover:text-white'
               }`}
             >
-              {mode}
+              {label}
             </button>
           ))}
         </div>
         <p className="mt-1 text-[11px] text-slate-400">
-          Auto enables on touchscreens; pick On for laptop trackpads.
+          Touch only assists the on-screen touch pad; choose All for laptop trackpads.
         </p>
       </div>
 

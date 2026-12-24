@@ -337,9 +337,7 @@ export class BlockfrontEngine {
   private autoFireCooldown = 0;
   private lastTouchInputAt = 0;
   private lastAimInputAt = 0;
-  private hasCoarsePointer =
-    typeof window !== 'undefined' &&
-    Boolean(window.matchMedia?.('(pointer: coarse)').matches || (navigator.maxTouchPoints ?? 0) > 0);
+  private lastLookSource: 'touch' | 'mouse' = 'mouse';
 
   // Local player identity & loadout
   private localPlayerId = 'guest';
@@ -952,8 +950,9 @@ export class BlockfrontEngine {
     this.touchMoveX = THREE.MathUtils.clamp(moveX, -1, 1);
     this.touchMoveY = THREE.MathUtils.clamp(moveY, -1, 1);
     this.touchSprint = sprint;
-    if (Math.abs(moveX) > 0.05 || Math.abs(moveY) > 0.05 || sprint) {
+    if (!this.pointerLocked && (Math.abs(moveX) > 0.05 || Math.abs(moveY) > 0.05 || sprint)) {
       this.lastTouchInputAt = performance.now();
+      this.lastLookSource = 'touch';
     }
   }
 
@@ -961,6 +960,7 @@ export class BlockfrontEngine {
     if (this.engineMode === 'menu') return;
     const now = performance.now();
     this.lastTouchInputAt = now;
+    this.lastLookSource = 'touch';
     if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
       this.lastAimInputAt = now;
     }
@@ -974,7 +974,7 @@ export class BlockfrontEngine {
       this.spectatorPitch = THREE.MathUtils.clamp(this.spectatorPitch + dy * sens * ySign, -Math.PI / 2 + 0.06, Math.PI / 2 - 0.06);
       return;
     }
-    if (this.isAimAssistActive()) {
+    if (this.isAimAssistActive('touch')) {
       const target = this.findAimAssistTarget();
       if (target) {
         sens *= this.computeAimFriction(target, dx, dy);
@@ -986,13 +986,19 @@ export class BlockfrontEngine {
   }
 
   public setVirtualFire(down: boolean) {
-    this.lastTouchInputAt = performance.now();
+    if (!this.pointerLocked) {
+      this.lastTouchInputAt = performance.now();
+      this.lastLookSource = 'touch';
+    }
     this.touchFireHeld = down;
     if (down) this.triggerPrimaryAction();
   }
 
   public setVirtualAds(down: boolean) {
-    this.lastTouchInputAt = performance.now();
+    if (!this.pointerLocked) {
+      this.lastTouchInputAt = performance.now();
+      this.lastLookSource = 'touch';
+    }
     this.touchAdsHeld = down;
   }
 
@@ -3638,13 +3644,13 @@ export class BlockfrontEngine {
     return d;
   }
 
-  private isAimAssistActive(): boolean {
+  private isAimAssistActive(source: 'touch' | 'mouse'): boolean {
     const mode = this.settings.aimAssist ?? 'auto';
     if (mode === 'off') return false;
     if (mode === 'on') return true;
+    // 'auto' (Touchpad Only): strictly activate for on-screen touch input, never pointer-locked mouse
     if (this.settings.touchControls === 'off') return false;
-    if (this.settings.touchControls === 'on') return true;
-    return this.hasCoarsePointer || performance.now() - this.lastTouchInputAt < 12000;
+    return source === 'touch' && performance.now() - this.lastTouchInputAt < 8000;
   }
 
   private findAimAssistTarget(): {
@@ -3740,7 +3746,8 @@ export class BlockfrontEngine {
   }
 
   private applyAimAssist(dt: number, moveMag: number) {
-    if (!this.isAimAssistActive()) return;
+    const source: 'touch' | 'mouse' = this.pointerLocked ? 'mouse' : this.lastLookSource;
+    if (!this.isAimAssistActive(source)) return;
     const engaged =
       performance.now() - this.lastAimInputAt < 380 ||
       moveMag > 0.12 ||
@@ -4057,6 +4064,7 @@ export class BlockfrontEngine {
 
   private onMouseMove = (e: MouseEvent) => {
     if (!this.pointerLocked || this.engineMode === 'menu') return;
+    this.lastLookSource = 'mouse';
     if (Math.abs(e.movementX) > 0 || Math.abs(e.movementY) > 0) {
       this.lastAimInputAt = performance.now();
     }
@@ -4064,7 +4072,7 @@ export class BlockfrontEngine {
     const curTan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
     const zoomRatio = baseTan > 0 ? Math.min(1, curTan / baseTan) : 1;
     let sens = 0.0022 * this.settings.sensitivity * zoomRatio;
-    if (this.isAimAssistActive()) {
+    if (this.isAimAssistActive('mouse')) {
       const target = this.findAimAssistTarget();
       if (target) {
         sens *= this.computeAimFriction(target, e.movementX, e.movementY);
@@ -4084,6 +4092,7 @@ export class BlockfrontEngine {
       this.requestPointerLock();
       return;
     }
+    this.lastLookSource = 'mouse';
     if (e.button === 0) {
       this.mouseDownLeft = true;
       this.triggerPrimaryAction();

@@ -344,7 +344,9 @@ function findProfileSchemaIssues(raw: Record<string, unknown>, uid: string): { u
   if ('unlockedAttachments' in raw && (!Array.isArray(raw.unlockedAttachments) || raw.unlockedAttachments.length > 32)) needsRepair = true;
   if ('unlockedPerks' in raw && (!Array.isArray(raw.unlockedPerks) || raw.unlockedPerks.length > 24)) needsRepair = true;
   if ('unlockedFinishers' in raw && (!Array.isArray(raw.unlockedFinishers) || raw.unlockedFinishers.length > 30)) needsRepair = true;
+  if ('equippedFinisher' in raw && (typeof raw.equippedFinisher !== 'string' || raw.equippedFinisher.length > 40)) needsRepair = true;
   if ('unlockedCharSkins' in raw && (!Array.isArray(raw.unlockedCharSkins) || raw.unlockedCharSkins.length > 30)) needsRepair = true;
+  if ('equippedCharSkin' in raw && (typeof raw.equippedCharSkin !== 'string' || raw.equippedCharSkin.length > 40)) needsRepair = true;
   if (typeof raw.challengeDay !== 'string' || raw.challengeDay.length > 12) needsRepair = true;
   if (!Array.isArray(raw.challenges) || raw.challenges.length > 5) needsRepair = true;
   return { unknownKeys, needsRepair };

@@ -34,6 +34,12 @@ import {
   ensureBattlePassState,
 } from '../shared/battlePass';
 import {
+  loadLocalLoadoutPrefs,
+  normalizeAttachmentsMap,
+  normalizePerksSelection,
+  saveLocalLoadoutPrefs,
+} from './loadoutPrefs';
+import {
   createDefaultProfile,
   DEFAULT_SETTINGS,
   generateDailyChallenges,
@@ -42,13 +48,12 @@ import {
   sanitizeCallsign,
   todayKey,
 } from '../shared/progression';
-import { DEFAULT_PERKS } from '../shared/gunsmith';
 import { getRankInfo, MAX_PRESTIGE } from '../shared/ranked';
 import type {
   FriendRelation,
   LeaderboardEntry,
   MatchRecord,
-  PerkId,
+  PerkSelection,
   PlayerProfile,
   PlayerSettings,
   WeaponAttachmentSelection,
@@ -180,22 +185,23 @@ function clampWeaponMastery(map?: Record<string, WeaponMasteryEntry>): Record<st
   return out;
 }
 
-function clampWeaponAttachments(
-  map?: Record<string, WeaponAttachmentSelection>
-): Record<string, WeaponAttachmentSelection> {
-  if (!map) return {};
-  const out: Record<string, WeaponAttachmentSelection> = {};
-  const entries = Object.entries(map).slice(0, 48);
-  for (const [k, v] of entries) {
-    if (!k || !v) continue;
-    out[String(k).slice(0, 40)] = {
-      optic: String(v.optic ?? 'iron').slice(0, 24),
-      muzzle: String(v.muzzle ?? 'standard').slice(0, 24),
-      mag: String(v.mag ?? 'standard').slice(0, 24),
-      underbarrel: String(v.underbarrel ?? 'standard').slice(0, 24),
-    };
-  }
-  return out;
+function clampBattlePass(raw?: PlayerProfile['battlePass']) {
+  const bp = ensureBattlePassState(raw);
+  return {
+    seasonId: String(bp.seasonId).slice(0, 40),
+    xp: Math.max(0, Math.min(BP_MAX_XP, Math.floor(bp.xp))),
+    premium: Boolean(bp.premium),
+    claimedFree: Array.from(new Set(bp.claimedFree))
+      .map((n) => Math.floor(n))
+      .filter((n) => n >= 1 && n <= BP_MAX_TIER)
+      .slice(0, 30),
+    claimedPremium: Array.from(new Set(bp.claimedPremium))
+      .map((n) => Math.floor(n))
+      .filter((n) => n >= 1 && n <= BP_MAX_TIER)
+      .slice(0, 30),
+    weekKey: String(bp.weekKey).slice(0, 16),
+    weeklyMissions: (Array.isArray(bp.weeklyMissions) ? bp.weeklyMissions : []).slice(0, 8),
+  };
 }
 
 function clampProfilePayload(p: PlayerProfile) {
@@ -225,13 +231,9 @@ function clampProfilePayload(p: PlayerProfile) {
       melee: String(p.skins.melee).slice(0, 40),
       utility: String(p.skins.utility).slice(0, 40),
     },
-    weaponAttachments: clampWeaponAttachments(p.weaponAttachments),
+    weaponAttachments: normalizeAttachmentsMap(p.weaponAttachments),
     unlockedAttachments: Array.from(new Set(p.unlockedAttachments ?? [])).slice(0, 32),
-    perks: {
-      mobility: String(p.perks?.mobility ?? DEFAULT_PERKS.mobility).slice(0, 24) as PerkId,
-      handling: String(p.perks?.handling ?? DEFAULT_PERKS.handling).slice(0, 24) as PerkId,
-      survivor: String(p.perks?.survivor ?? DEFAULT_PERKS.survivor).slice(0, 24) as PerkId,
-    },
+    perks: normalizePerksSelection(p.perks),
     unlockedPerks: Array.from(
       new Set(p.unlockedPerks ?? ['lightweight', 'sleight-of-hand', 'quick-fix'])
     ).slice(0, 24),
@@ -241,24 +243,7 @@ function clampProfilePayload(p: PlayerProfile) {
     unlockedFinishers: Array.from(new Set(p.unlockedFinishers ?? ['prism-shatter'])).slice(0, 30),
     equippedCharSkin: String(p.equippedCharSkin ?? 'slate-tactician').slice(0, 40),
     unlockedCharSkins: Array.from(new Set(p.unlockedCharSkins ?? ['slate-tactician'])).slice(0, 30),
-    battlePass: (() => {
-      const bp = ensureBattlePassState(p.battlePass);
-      return {
-        seasonId: String(bp.seasonId).slice(0, 40),
-        xp: Math.max(0, Math.min(BP_MAX_XP, Math.floor(bp.xp))),
-        premium: Boolean(bp.premium),
-        claimedFree: Array.from(new Set(bp.claimedFree))
-          .map((n) => Math.floor(n))
-          .filter((n) => n >= 1 && n <= BP_MAX_TIER)
-          .slice(0, 30),
-        claimedPremium: Array.from(new Set(bp.claimedPremium))
-          .map((n) => Math.floor(n))
-          .filter((n) => n >= 1 && n <= BP_MAX_TIER)
-          .slice(0, 30),
-        weekKey: String(bp.weekKey).slice(0, 16),
-        weeklyMissions: bp.weeklyMissions.slice(0, 8),
-      };
-    })(),
+    battlePass: clampBattlePass(p.battlePass),
     stats: {
       wins: Math.max(0, Math.floor(p.stats.wins)),
       losses: Math.max(0, Math.floor(p.stats.losses)),
@@ -275,22 +260,71 @@ function clampProfilePayload(p: PlayerProfile) {
   };
 }
 
-export async function loadOrCreateProfile(user: User, preferredCallsign?: string): Promise<PlayerProfile> {
-  const path = `players/${user.uid}`;
+const inFlightProfileLoads = new Map<string, Promise<PlayerProfile>>();
+
+export function loadOrCreateProfile(user: User, preferredCallsign?: string): Promise<PlayerProfile> {
+  const existing = inFlightProfileLoads.get(user.uid);
+  if (existing) return existing;
+  const task = loadOrCreateProfileInternal(user, preferredCallsign).finally(() => {
+    inFlightProfileLoads.delete(user.uid);
+  });
+  inFlightProfileLoads.set(user.uid, task);
+  return task;
+}
+
+async function loadOrCreateProfileInternal(user: User, preferredCallsign?: string): Promise<PlayerProfile> {
+  let currentPath = `players/${user.uid}`;
+  let currentOp: OperationType = OperationType.GET;
   const ref = doc(db, 'players', user.uid);
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      const raw = snap.data() as PlayerProfile;
+      const raw = snap.data() as PlayerProfile & { updatedAt?: { toMillis?: () => number } };
       const day = todayKey();
       const wk = currentWeekKey();
+      const cloudAtts = normalizeAttachmentsMap(raw.weaponAttachments);
+      const cloudPerks = normalizePerksSelection(raw.perks);
+      const cloudUpdatedAtMs = typeof raw.updatedAt?.toMillis === 'function' ? raw.updatedAt.toMillis() : 0;
+      const localPrefs = loadLocalLoadoutPrefs(user.uid);
+      const useLocalPrefs = Boolean(localPrefs && localPrefs.updatedAtMs > cloudUpdatedAtMs);
+      const resolvedAtts = useLocalPrefs && localPrefs
+        ? normalizeAttachmentsMap({ ...cloudAtts, ...localPrefs.weaponAttachments })
+        : cloudAtts;
+      const resolvedPerks = useLocalPrefs && localPrefs ? localPrefs.perks : cloudPerks;
+      const resolvedUnlockedPerks = Array.from(
+        new Set(['lightweight', 'sleight-of-hand', 'quick-fix', ...(raw.unlockedPerks ?? [])])
+      ).slice(0, 24);
       let profile: PlayerProfile = {
         ...createDefaultProfile(user.uid, raw.callsign || user.displayName || 'Operator'),
         ...raw,
         uid: user.uid,
         isGuest: false,
+        weaponAttachments: resolvedAtts,
+        unlockedAttachments: Array.from(new Set(raw.unlockedAttachments ?? [])).slice(0, 32),
+        perks: resolvedPerks,
+        unlockedPerks: resolvedUnlockedPerks,
       };
       const patch: Record<string, unknown> = {};
+      const attKeys = new Set([...Object.keys(resolvedAtts), ...Object.keys(cloudAtts)]);
+      let attsDiffer = false;
+      for (const k of attKeys) {
+        const a = resolvedAtts[k];
+        const b = cloudAtts[k];
+        if (!a || !b || a.optic !== b.optic || a.muzzle !== b.muzzle || a.mag !== b.mag || a.underbarrel !== b.underbarrel) {
+          attsDiffer = true;
+          break;
+        }
+      }
+      const perksDiffer =
+        resolvedPerks.mobility !== cloudPerks.mobility ||
+        resolvedPerks.handling !== cloudPerks.handling ||
+        resolvedPerks.survivor !== cloudPerks.survivor;
+      if (useLocalPrefs && (attsDiffer || perksDiffer)) {
+        patch.weaponAttachments = resolvedAtts;
+        patch.perks = resolvedPerks;
+      } else {
+        saveLocalLoadoutPrefs(user.uid, resolvedAtts, resolvedPerks, cloudUpdatedAtMs || Date.now());
+      }
       if (profile.challengeDay !== day) {
         profile = {
           ...profile,
@@ -301,13 +335,15 @@ export async function loadOrCreateProfile(user: User, preferredCallsign?: string
         patch.challenges = profile.challenges;
       }
       if (!raw.battlePass || raw.battlePass.weekKey !== wk || raw.battlePass.seasonId !== 'season-1-neon-breach') {
+        const clampedBp = clampBattlePass(raw.battlePass);
         profile = {
           ...profile,
-          battlePass: ensureBattlePassState(raw.battlePass),
+          battlePass: clampedBp,
         };
-        patch.battlePass = profile.battlePass;
+        patch.battlePass = clampedBp;
       }
       if (Object.keys(patch).length > 0) {
+        currentOp = OperationType.UPDATE;
         await updateDoc(ref, {
           ...patch,
           updatedAt: serverTimestamp(),
@@ -322,6 +358,7 @@ export async function loadOrCreateProfile(user: User, preferredCallsign?: string
       preferredCallsign || user.displayName || user.email?.split('@')[0] || 'Operator',
       false
     );
+    currentOp = OperationType.CREATE;
     await setDoc(ref, {
       ...clampProfilePayload(fresh),
       createdAt: serverTimestamp(),
@@ -329,6 +366,7 @@ export async function loadOrCreateProfile(user: User, preferredCallsign?: string
     });
 
     // Save private account settings in isolated subcollection
+    currentPath = `players/${user.uid}/private/account`;
     const privRef = doc(db, 'players', user.uid, 'private', 'account');
     await setDoc(privRef, {
       uid: user.uid,
@@ -342,7 +380,7 @@ export async function loadOrCreateProfile(user: User, preferredCallsign?: string
     void syncPublicDirectoryAndLeaderboard(fresh).catch(() => {});
     return fresh;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, currentOp, currentPath);
   }
 }
 
@@ -357,6 +395,25 @@ export async function saveProfileToCloud(profile: PlayerProfile): Promise<void> 
       updatedAt: serverTimestamp(),
     });
     void syncPublicDirectoryAndLeaderboard(profile).catch(() => {});
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function saveLoadoutPreferencesToCloud(
+  uid: string,
+  weaponAttachments?: Record<string, WeaponAttachmentSelection> | null,
+  perks?: Partial<PerkSelection> | null
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== uid) return;
+  const path = `players/${user.uid}`;
+  try {
+    await updateDoc(doc(db, 'players', user.uid), {
+      weaponAttachments: normalizeAttachmentsMap(weaponAttachments),
+      perks: normalizePerksSelection(perks),
+      updatedAt: serverTimestamp(),
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

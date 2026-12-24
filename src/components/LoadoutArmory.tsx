@@ -276,7 +276,7 @@ export function LoadoutArmory({
                   <Wrench className="h-4 w-4 text-sky-400" />
                   <span>3D Gunsmith Attachments</span>
                   <span className="text-xs font-normal text-slate-400">
-                    · Unlock free at Mastery Tier or instant with Block Keys
+                    · Auto-saved per weapon
                   </span>
                 </div>
                 <div className="flex items-center gap-1 rounded border border-white/10 bg-[#111827] p-0.5">
@@ -381,7 +381,7 @@ export function LoadoutArmory({
                 <Zap className="h-4 w-4 text-amber-400" />
                 <span>Tactical Perks</span>
               </div>
-              <span className="text-xs text-slate-400">Active across all match modes</span>
+              <span className="text-xs text-slate-400">Auto-saved · Active across all match modes</span>
             </div>
 
             <div className="flex flex-col gap-3">

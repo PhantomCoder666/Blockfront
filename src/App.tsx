@@ -24,6 +24,7 @@ import {
   lookupPlayerByCallsign,
   removeFriendRelation,
   saveAccountSettings,
+  saveLoadoutPreferencesToCloud,
   saveMatchRecord,
   saveProfileToCloud,
   sendFriendRequest,
@@ -31,6 +32,12 @@ import {
   subscribeAuth,
   testFirestoreConnection,
 } from './services/firebase';
+import {
+  loadLocalLoadoutPrefs,
+  normalizeAttachmentsMap,
+  normalizePerksSelection,
+  saveLocalLoadoutPrefs,
+} from './services/loadoutPrefs';
 import { gameNetwork } from './services/network';
 import { ARENAS, getArenaById } from './shared/maps';
 import {
@@ -79,6 +86,7 @@ import type {
   MatchRecord,
   PartyState,
   PerkId,
+  PerkSelection,
   PerkSlot,
   PlayerProfile,
   PlayerSettings,
@@ -87,6 +95,7 @@ import type {
   ServerMessage,
   SkinSpec,
   TeamId,
+  WeaponAttachmentSelection,
   WeaponSlot,
   WeaponSpec,
 } from './shared/types';
@@ -109,7 +118,21 @@ function loadGuestProfile(): PlayerProfile {
           parsed.challenges = generateDailyChallenges(day);
         }
         parsed.battlePass = ensureBattlePassState(parsed.battlePass);
-        return { ...parsed, isGuest: true };
+        const savedPrefs = loadLocalLoadoutPrefs(parsed.uid);
+        const weaponAttachments = savedPrefs
+          ? { ...normalizeAttachmentsMap(parsed.weaponAttachments), ...savedPrefs.weaponAttachments }
+          : normalizeAttachmentsMap(parsed.weaponAttachments);
+        const perks = savedPrefs ? savedPrefs.perks : normalizePerksSelection(parsed.perks);
+        return {
+          ...parsed,
+          weaponAttachments,
+          unlockedAttachments: Array.from(new Set(parsed.unlockedAttachments ?? [])),
+          perks,
+          unlockedPerks: Array.from(
+            new Set(['lightweight', 'sleight-of-hand', 'quick-fix', ...(parsed.unlockedPerks ?? [])])
+          ),
+          isGuest: true,
+        };
       }
     }
   } catch {
@@ -336,17 +359,70 @@ function BlockfrontApp() {
     }
   }, []);
 
-  const persistProfile = useCallback((next: PlayerProfile) => {
+  const pendingPrefsSyncRef = useRef<{
+    timer: number | null;
+    uid: string;
+    attachments: Record<string, WeaponAttachmentSelection>;
+    perks: PerkSelection;
+  } | null>(null);
+
+  const flushPendingPrefsSync = useCallback(() => {
+    const pending = pendingPrefsSyncRef.current;
+    if (!pending) return;
+    if (pending.timer !== null) {
+      window.clearTimeout(pending.timer);
+    }
+    pendingPrefsSyncRef.current = null;
+    saveLoadoutPreferencesToCloud(pending.uid, pending.attachments, pending.perks).catch((err) => {
+      console.error('Failed to save loadout preferences:', err);
+      notify('Could not sync Gunsmith preferences to cloud. Saved locally.');
+    });
+  }, [notify]);
+
+  useEffect(() => {
+    const onHide = () => flushPendingPrefsSync();
+    window.addEventListener('pagehide', onHide);
+    return () => {
+      window.removeEventListener('pagehide', onHide);
+      flushPendingPrefsSync();
+    };
+  }, [flushPendingPrefsSync]);
+
+  const scheduleCloudPrefsSync = useCallback(
+    (uid: string, attachments: Record<string, WeaponAttachmentSelection>, perks: PerkSelection) => {
+      const prev = pendingPrefsSyncRef.current;
+      if (prev && prev.timer !== null) {
+        window.clearTimeout(prev.timer);
+      }
+      const timer = window.setTimeout(() => {
+        flushPendingPrefsSync();
+      }, 1000);
+      pendingPrefsSyncRef.current = { timer, uid, attachments, perks };
+    },
+    [flushPendingPrefsSync]
+  );
+
+  const persistProfile = useCallback((next: PlayerProfile, options?: { skipCloud?: boolean }) => {
+    profileRef.current = next;
     setProfile(next);
+    saveLocalLoadoutPrefs(next.uid, next.weaponAttachments, next.perks);
     if (next.isGuest) {
       try {
         localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(next));
       } catch {
         // ignore
       }
-    } else {
+    } else if (!options?.skipCloud) {
+      const pending = pendingPrefsSyncRef.current;
+      if (pending && pending.uid === next.uid) {
+        if (pending.timer !== null) {
+          window.clearTimeout(pending.timer);
+        }
+        pendingPrefsSyncRef.current = null;
+      }
       saveProfileToCloud(next).catch((err) => {
         console.error('Failed to sync profile:', err);
+        notify('Could not sync profile to cloud. Saved locally.');
       });
     }
     gameNetwork.send({
@@ -357,7 +433,7 @@ function BlockfrontApp() {
       perks: next.perks,
     });
     engineRef.current?.setIdentity(next.uid, next.callsign, next.loadout, next.skins, next);
-  }, []);
+  }, [notify]);
 
   const handleMatchCompleted = useCallback(
     (res: NonNullable<HudState['practiceResult']>) => {
@@ -555,6 +631,7 @@ function BlockfrontApp() {
         setShowAuthModal(false);
         try {
           const cloudProfile = await loadOrCreateProfile(user);
+          profileRef.current = cloudProfile;
           setProfile(cloudProfile);
           engineRef.current?.setIdentity(cloudProfile.uid, cloudProfile.callsign, cloudProfile.loadout, cloudProfile.skins, cloudProfile);
           gameNetwork.connect({
@@ -588,6 +665,11 @@ function BlockfrontApp() {
           setAuthReady(true);
         }
       } else {
+        const pending = pendingPrefsSyncRef.current;
+        if (pending && pending.timer !== null) {
+          window.clearTimeout(pending.timer);
+        }
+        pendingPrefsSyncRef.current = null;
         setIsAuthenticated(false);
         setMatchHistory([]);
         setFriendships([]);
@@ -595,7 +677,15 @@ function BlockfrontApp() {
         setParty(null);
         gameNetwork.disconnect();
         const placeholder = loadGuestProfile();
+        profileRef.current = placeholder;
         setProfile(placeholder);
+        engineRef.current?.setIdentity(
+          placeholder.uid,
+          placeholder.callsign,
+          placeholder.loadout,
+          placeholder.skins,
+          placeholder
+        );
         setAuthReady(true);
       }
     });
@@ -859,30 +949,33 @@ function BlockfrontApp() {
   };
 
   const handleEquipWeapon = (slot: WeaponSlot, weaponId: string) => {
-    const nextLoadout = { ...profile.loadout, [slot]: weaponId };
-    engineRef.current?.updateLoadout(nextLoadout, profile.skins);
+    const cur = profileRef.current;
+    const nextLoadout = { ...cur.loadout, [slot]: weaponId };
+    engineRef.current?.updateLoadout(nextLoadout, cur.skins, cur.weaponAttachments, cur.perks);
     persistProfile({
-      ...profile,
+      ...cur,
       loadout: nextLoadout,
     });
   };
 
   const handleUnlockWeapon = (weapon: WeaponSpec) => {
-    if (profile.keys < weapon.unlockCost) return;
-    if (profile.unlockedWeapons.includes(weapon.id)) return;
+    const cur = profileRef.current;
+    if (cur.keys < weapon.unlockCost) return;
+    if (cur.unlockedWeapons.includes(weapon.id)) return;
     persistProfile({
-      ...profile,
-      keys: profile.keys - weapon.unlockCost,
-      unlockedWeapons: [...profile.unlockedWeapons, weapon.id],
-      loadout: { ...profile.loadout, [weapon.slot]: weapon.id },
+      ...cur,
+      keys: cur.keys - weapon.unlockCost,
+      unlockedWeapons: [...cur.unlockedWeapons, weapon.id],
+      loadout: { ...cur.loadout, [weapon.slot]: weapon.id },
     });
     notify(`Unlocked and equipped ${weapon.name}!`);
   };
 
   const handleEquipSkin = (slot: WeaponSlot, skinId: string) => {
+    const cur = profileRef.current;
     persistProfile({
-      ...profile,
-      skins: { ...profile.skins, [slot]: skinId },
+      ...cur,
+      skins: { ...cur.skins, [slot]: skinId },
     });
   };
 
@@ -909,15 +1002,24 @@ function BlockfrontApp() {
   const handleEquipAttachment = (weaponId: string, slot: AttachmentSlot, attachmentId: string) => {
     const cur = profileRef.current;
     const prevWeaponAtts = getWeaponAttachments(weaponId, cur.weaponAttachments);
+    if (prevWeaponAtts[slot] === attachmentId) return;
     const nextMap = {
-      ...(cur.weaponAttachments ?? {}),
+      ...normalizeAttachmentsMap(cur.weaponAttachments),
       [weaponId]: { ...prevWeaponAtts, [slot]: attachmentId },
     };
-    engineRef.current?.updateLoadout(cur.loadout, cur.skins, nextMap, cur.perks);
-    persistProfile({
-      ...cur,
-      weaponAttachments: nextMap,
-    });
+    const nextPerks = normalizePerksSelection(cur.perks);
+    engineRef.current?.updateLoadout(cur.loadout, cur.skins, nextMap, nextPerks);
+    persistProfile(
+      {
+        ...cur,
+        weaponAttachments: nextMap,
+        perks: nextPerks,
+      },
+      { skipCloud: true }
+    );
+    if (!cur.isGuest) {
+      scheduleCloudPrefsSync(cur.uid, nextMap, nextPerks);
+    }
   };
 
   const handleUnlockAttachment = (weaponId: string, slot: AttachmentSlot, attachmentId: string, cost: number) => {
@@ -927,43 +1029,57 @@ function BlockfrontApp() {
     if (cur.keys < cost || unlocked.includes(key)) return;
     const prevWeaponAtts = getWeaponAttachments(weaponId, cur.weaponAttachments);
     const nextMap = {
-      ...(cur.weaponAttachments ?? {}),
+      ...normalizeAttachmentsMap(cur.weaponAttachments),
       [weaponId]: { ...prevWeaponAtts, [slot]: attachmentId },
     };
-    engineRef.current?.updateLoadout(cur.loadout, cur.skins, nextMap, cur.perks);
+    const nextPerks = normalizePerksSelection(cur.perks);
+    engineRef.current?.updateLoadout(cur.loadout, cur.skins, nextMap, nextPerks);
     persistProfile({
       ...cur,
       keys: cur.keys - cost,
       unlockedAttachments: [...unlocked, key],
       weaponAttachments: nextMap,
+      perks: nextPerks,
     });
-    notify('Attachment unlocked and equipped!');
+    notify('Attachment unlocked and saved!');
   };
 
   const handleEquipPerk = (slot: PerkSlot, perkId: PerkId) => {
     const cur = profileRef.current;
-    const nextPerks = { ...(cur.perks ?? DEFAULT_PERKS), [slot]: perkId };
-    engineRef.current?.updateLoadout(cur.loadout, cur.skins, cur.weaponAttachments, nextPerks);
-    persistProfile({
-      ...cur,
-      perks: nextPerks,
-    });
-    notify(`${getPerkById(perkId)?.name ?? 'Perk'} equipped.`);
+    const prevPerks = normalizePerksSelection(cur.perks);
+    if (prevPerks[slot] === perkId) return;
+    const nextPerks = { ...prevPerks, [slot]: perkId };
+    const nextMap = normalizeAttachmentsMap(cur.weaponAttachments);
+    engineRef.current?.updateLoadout(cur.loadout, cur.skins, nextMap, nextPerks);
+    persistProfile(
+      {
+        ...cur,
+        weaponAttachments: nextMap,
+        perks: nextPerks,
+      },
+      { skipCloud: true }
+    );
+    if (!cur.isGuest) {
+      scheduleCloudPrefsSync(cur.uid, nextMap, nextPerks);
+    }
+    notify(`${getPerkById(perkId)?.name ?? 'Perk'} saved.`);
   };
 
   const handleUnlockPerk = (slot: PerkSlot, perkId: PerkId, cost: number) => {
     const cur = profileRef.current;
     const unlocked = cur.unlockedPerks ?? ['lightweight', 'sleight-of-hand', 'quick-fix'];
     if (cur.keys < cost || unlocked.includes(perkId)) return;
-    const nextPerks = { ...(cur.perks ?? DEFAULT_PERKS), [slot]: perkId };
-    engineRef.current?.updateLoadout(cur.loadout, cur.skins, cur.weaponAttachments, nextPerks);
+    const nextPerks = { ...normalizePerksSelection(cur.perks), [slot]: perkId };
+    const nextMap = normalizeAttachmentsMap(cur.weaponAttachments);
+    engineRef.current?.updateLoadout(cur.loadout, cur.skins, nextMap, nextPerks);
     persistProfile({
       ...cur,
       keys: cur.keys - cost,
       unlockedPerks: [...unlocked, perkId],
+      weaponAttachments: nextMap,
       perks: nextPerks,
     });
-    notify(`${getPerkById(perkId)?.name ?? 'Perk'} unlocked and equipped!`);
+    notify(`${getPerkById(perkId)?.name ?? 'Perk'} unlocked and saved!`);
   };
 
   const applyBpReward = (base: PlayerProfile, reward: BattlePassReward): { next: PlayerProfile; note: string } => {
@@ -1191,6 +1307,14 @@ function BlockfrontApp() {
   };
 
   const handleSignOut = async () => {
+    const pending = pendingPrefsSyncRef.current;
+    if (pending) {
+      if (pending.timer !== null) {
+        window.clearTimeout(pending.timer);
+      }
+      pendingPrefsSyncRef.current = null;
+      await saveLoadoutPreferencesToCloud(pending.uid, pending.attachments, pending.perks).catch(() => {});
+    }
     await signOutAccount();
     notify('Signed out.');
   };

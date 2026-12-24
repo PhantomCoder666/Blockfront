@@ -106,6 +106,11 @@ export function buildWeaponModel(
 
   let muzzleOffset = new THREE.Vector3(0, 0.04, -0.62);
   let adsOffset = new THREE.Vector3(0, -0.105, -0.28);
+  const hasCustomOptic = Boolean(
+    attachments?.optic &&
+      attachments.optic !== 'iron' &&
+      (weapon.slot === 'primary' || weapon.slot === 'secondary')
+  );
 
   switch (weapon.category) {
     case 'assault-rifle':
@@ -116,7 +121,9 @@ export function buildWeaponModel(
       part(group, 0.055, 0.18, 0.09, 0, -0.1, -0.12, darkMetal, 0.22); // angled mag
       part(group, 0.052, 0.14, 0.07, 0, -0.1, 0.09, gripMat, -0.25); // grip
       part(group, 0.075, 0.1, 0.24, 0, 0.01, 0.3, gripMat); // stock
-      hollowOptic(group, 0.064, 0.048, 0.07, 0.114, -0.03, darkMetal, '#ef4444'); // see-through holo sight
+      if (!hasCustomOptic) {
+        hollowOptic(group, 0.064, 0.048, 0.07, 0.114, -0.03, darkMetal, '#ef4444'); // see-through holo sight
+      }
       part(group, 0.098, 0.022, 0.22, 0, 0.03, -0.34, accentMat); // side stripe
       muzzleOffset = new THREE.Vector3(0, 0.03, -0.82);
       adsOffset = new THREE.Vector3(0, -0.114, -0.25);
@@ -129,7 +136,9 @@ export function buildWeaponModel(
       part(group, 0.046, 0.2, 0.06, 0, -0.12, -0.14, darkMetal, 0.1); // tall stick mag
       part(group, 0.048, 0.12, 0.06, 0, -0.09, 0.03, gripMat, -0.18); // pistol grip
       part(group, 0.04, 0.04, 0.22, 0, 0.05, 0.18, darkMetal); // wire stock
-      hollowOptic(group, 0.056, 0.044, 0.06, 0.11, -0.07, darkMetal, '#38bdf8'); // compact reflex sight
+      if (!hasCustomOptic) {
+        hollowOptic(group, 0.056, 0.044, 0.06, 0.11, -0.07, darkMetal, '#38bdf8'); // compact reflex sight
+      }
       muzzleOffset = new THREE.Vector3(0, 0.03, -0.48);
       adsOffset = new THREE.Vector3(0, -0.11, -0.24);
       break;
@@ -153,11 +162,13 @@ export function buildWeaponModel(
       part(group, 0.03, 0.03, 0.66, 0, 0.04, -0.64, darkMetal); // long barrel
       part(group, 0.056, 0.052, 0.1, 0, 0.04, -0.96, accentMat); // muzzle brake
       // Scope (3rd-person & Armory silhouette)
-      part(group, 0.03, 0.04, 0.05, 0, 0.08, -0.14, darkMetal);
-      part(group, 0.03, 0.04, 0.05, 0, 0.08, 0.02, darkMetal);
-      part(group, 0.064, 0.064, 0.32, 0, 0.12, -0.06, darkMetal);
-      part(group, 0.076, 0.076, 0.06, 0, 0.12, -0.22, accentMat); // objective ring
-      part(group, 0.058, 0.058, 0.01, 0, 0.12, -0.252, new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.4 })); // objective glass
+      if (!hasCustomOptic) {
+        part(group, 0.03, 0.04, 0.05, 0, 0.08, -0.14, darkMetal);
+        part(group, 0.03, 0.04, 0.05, 0, 0.08, 0.02, darkMetal);
+        part(group, 0.064, 0.064, 0.32, 0, 0.12, -0.06, darkMetal);
+        part(group, 0.076, 0.076, 0.06, 0, 0.12, -0.22, accentMat); // objective ring
+        part(group, 0.058, 0.058, 0.01, 0, 0.12, -0.252, new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.4 })); // objective glass
+      }
       part(group, 0.05, 0.11, 0.09, 0, -0.09, -0.14, darkMetal); // mag
       part(group, 0.072, 0.11, 0.34, 0, 0.0, 0.36, gripMat); // precision stock
       part(group, 0.09, 0.025, 0.025, 0.06, 0.03, 0.06, darkMetal); // bolt handle
@@ -173,10 +184,12 @@ export function buildWeaponModel(
       part(group, 0.054, 0.13, 0.07, 0, -0.09, 0.14, gripMat, -0.24);
       part(group, 0.075, 0.1, 0.26, 0, 0.01, 0.33, bodyMat);
       // ACOG housing (overlay active when scoped in first-person)
-      part(group, 0.034, 0.032, 0.11, 0, 0.085, -0.04, darkMetal);
-      part(group, 0.058, 0.052, 0.17, 0, 0.118, -0.05, darkMetal);
-      part(group, 0.064, 0.058, 0.022, 0, 0.118, -0.135, accentMat);
-      part(group, 0.046, 0.042, 0.008, 0, 0.118, -0.148, new THREE.MeshBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.38 }));
+      if (!hasCustomOptic) {
+        part(group, 0.034, 0.032, 0.11, 0, 0.085, -0.04, darkMetal);
+        part(group, 0.058, 0.052, 0.17, 0, 0.118, -0.05, darkMetal);
+        part(group, 0.064, 0.058, 0.022, 0, 0.118, -0.135, accentMat);
+        part(group, 0.046, 0.042, 0.008, 0, 0.118, -0.148, new THREE.MeshBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.38 }));
+      }
       part(group, 0.098, 0.022, 0.28, 0, 0.05, -0.32, accentMat);
       muzzleOffset = new THREE.Vector3(0, 0.035, -0.8);
       adsOffset = new THREE.Vector3(0, -0.118, -0.22);
@@ -199,7 +212,9 @@ export function buildWeaponModel(
       part(group, 0.036, 0.036, 0.14, 0, 0.045, -0.24, darkMetal);
       part(group, 0.045, 0.22, 0.058, 0, -0.11, 0.04, darkMetal, -0.1); // extended mag
       part(group, 0.078, 0.022, 0.2, 0, 0.06, -0.08, accentMat);
-      hollowOptic(group, 0.048, 0.036, 0.045, 0.106, -0.03, darkMetal, '#f97316'); // micro red dot
+      if (!hasCustomOptic) {
+        hollowOptic(group, 0.048, 0.036, 0.045, 0.106, -0.03, darkMetal, '#f97316'); // micro red dot
+      }
       muzzleOffset = new THREE.Vector3(0, 0.045, -0.34);
       adsOffset = new THREE.Vector3(0, -0.106, -0.23);
       break;
@@ -256,7 +271,9 @@ export function buildWeaponModel(
       part(group, 0.48, 0.01, 0.01, 0, 0.03, -0.22, accentMat); // taut string
       part(group, 0.02, 0.02, 0.42, 0, 0.05, -0.32, accentMat); // loaded bolt
       part(group, 0.05, 0.13, 0.065, 0, -0.08, 0.06, gripMat, -0.22);
-      hollowOptic(group, 0.054, 0.042, 0.06, 0.095, -0.04, darkMetal, '#a855f7');
+      if (!hasCustomOptic) {
+        hollowOptic(group, 0.054, 0.042, 0.06, 0.095, -0.04, darkMetal, '#a855f7');
+      }
       muzzleOffset = new THREE.Vector3(0, 0.05, -0.56);
       adsOffset = new THREE.Vector3(0, -0.095, -0.24);
       break;
@@ -300,12 +317,14 @@ export function buildWeaponModel(
     case 'paintball':
       part(group, 0.08, 0.1, 0.44, 0, 0.02, -0.08, bodyMat);
       part(group, 0.042, 0.042, 0.32, 0, 0.03, -0.44, darkMetal);
-      // Side-offset feedneck + tournament hopper so center sightline is unobstructed
-      part(group, 0.045, 0.042, 0.055, 0.052, 0.08, -0.06, darkMetal, 0, 0, -0.45);
-      part(group, 0.1, 0.115, 0.18, 0.095, 0.125, -0.06, accentMat);
+      // Side-offset feedneck + compact low-profile hopper clear of the ADS optic window
+      part(group, 0.044, 0.034, 0.05, 0.068, 0.042, -0.09, darkMetal, 0, 0, -0.35);
+      part(group, 0.072, 0.078, 0.145, 0.126, 0.058, -0.1, accentMat);
       part(group, 0.05, 0.14, 0.065, 0, -0.09, 0.04, gripMat, -0.22);
       part(group, 0.068, 0.068, 0.22, 0, -0.05, 0.22, darkMetal); // air tank stock
-      hollowOptic(group, 0.058, 0.044, 0.065, 0.105, -0.04, darkMetal, '#ec4899');
+      if (!hasCustomOptic) {
+        hollowOptic(group, 0.058, 0.044, 0.065, 0.105, -0.04, darkMetal, '#ec4899');
+      }
       muzzleOffset = new THREE.Vector3(0, 0.03, -0.62);
       adsOffset = new THREE.Vector3(0, -0.105, -0.24);
       break;
@@ -328,7 +347,9 @@ export function buildWeaponModel(
       part(group, 0.032, 0.032, 0.4, 0, 0.02, -0.42, accentMat); // glowing core
       part(group, 0.05, 0.14, 0.065, 0, -0.09, 0.08, gripMat, -0.25);
       part(group, 0.072, 0.09, 0.24, 0, 0.01, 0.28, bodyMat);
-      hollowOptic(group, 0.06, 0.046, 0.065, 0.112, -0.04, darkMetal, weapon.accentColor);
+      if (!hasCustomOptic) {
+        hollowOptic(group, 0.06, 0.046, 0.065, 0.112, -0.04, darkMetal, weapon.accentColor);
+      }
       muzzleOffset = new THREE.Vector3(0, 0.02, -0.68);
       adsOffset = new THREE.Vector3(0, -0.112, -0.24);
       break;
@@ -357,7 +378,9 @@ export function buildWeaponModel(
       part(group, 0.078, 0.09, 0.32, 0, 0.035, -0.08, bodyMat);
       part(group, 0.056, 0.056, 0.16, 0, 0.035, -0.28, accentMat); // emitter cone
       part(group, 0.05, 0.14, 0.068, 0, -0.08, 0.05, gripMat, -0.24);
-      hollowOptic(group, 0.05, 0.038, 0.05, 0.105, -0.04, darkMetal, weapon.accentColor);
+      if (!hasCustomOptic) {
+        hollowOptic(group, 0.05, 0.038, 0.05, 0.105, -0.04, darkMetal, weapon.accentColor);
+      }
       muzzleOffset = new THREE.Vector3(0, 0.035, -0.38);
       adsOffset = new THREE.Vector3(0, -0.105, -0.24);
       break;
@@ -495,7 +518,8 @@ export function buildWeaponModel(
         adsOffset = new THREE.Vector3(0, -(railY + 0.02), -0.22);
       } else if (attachments.optic === 'thermal') {
         hollowOptic(group, 0.064, 0.05, 0.085, railY + 0.016, railZ, darkMetal, '#f59e0b');
-        part(group, 0.022, 0.012, 0.05, 0, railY + 0.045, railZ, accentMat);
+        part(group, 0.032, 0.008, 0.056, 0, railY + 0.044, railZ, darkMetal);
+        part(group, 0.009, 0.005, 0.012, 0, railY + 0.049, railZ + 0.018, new THREE.MeshBasicMaterial({ color: 0xf59e0b }));
         adsOffset = new THREE.Vector3(0, -(railY + 0.016), -0.23);
       }
     }

@@ -322,6 +322,8 @@ export class BlockfrontEngine {
   // Input state
   private keys = new Set<string>();
   private pointerLocked = false;
+  private lastPointerLockExitAt = 0;
+  private pointerLockRetryTimer: number | null = null;
 
   // Bots (practice) & Remote Players (online)
   private bots: LocalBot[] = [];
@@ -633,18 +635,53 @@ export class BlockfrontEngine {
     this.emitHud();
   }
 
-  public requestPointerLock() {
-    if (this.disposed || this.engineMode === 'menu') return;
-    try {
-      this.renderer.domElement.requestPointerLock?.();
-    } catch {
-      // iFrame pointer lock fallback silently ignored
+  private clearPointerLockRetry() {
+    if (this.pointerLockRetryTimer !== null) {
+      window.clearTimeout(this.pointerLockRetryTimer);
+      this.pointerLockRetryTimer = null;
     }
   }
 
+  public requestPointerLock(allowCooldownRetry = true) {
+    if (this.disposed || this.engineMode === 'menu') return;
+    if (document.pointerLockElement === this.renderer.domElement) return;
+    this.clearPointerLockRetry();
+
+    const tryAcquire = (canRetry: boolean) => {
+      if (this.disposed || this.engineMode === 'menu' || this.pointerLocked) return;
+      if ((this.engineMode === 'practice' || this.engineMode === 'online') && (this.phase === 'weapon-pick' || this.phase === 'match-end')) {
+        return;
+      }
+      try {
+        const res = this.renderer.domElement.requestPointerLock?.() as unknown as Promise<void> | undefined;
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {
+            const elapsed = performance.now() - this.lastPointerLockExitAt;
+            if (canRetry && elapsed < 1400) {
+              const waitMs = Math.max(180, Math.ceil(1350 - elapsed));
+              this.clearPointerLockRetry();
+              this.pointerLockRetryTimer = window.setTimeout(() => {
+                this.pointerLockRetryTimer = null;
+                tryAcquire(false);
+              }, waitMs);
+            }
+          });
+        }
+      } catch {
+        // iFrame / browser pointer lock cooldown fallback silently ignored
+      }
+    };
+
+    tryAcquire(allowCooldownRetry);
+  }
+
   public exitPointerLock() {
+    this.clearPointerLockRetry();
     try {
-      if (document.pointerLockElement) document.exitPointerLock?.();
+      if (document.pointerLockElement) {
+        this.lastPointerLockExitAt = performance.now();
+        document.exitPointerLock?.();
+      }
     } catch {
       // ignore
     }
@@ -2662,12 +2699,23 @@ export class BlockfrontEngine {
   };
 
   private onPointerLockChange = () => {
+    const wasLocked = this.pointerLocked;
     this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
     if (!this.pointerLocked) {
+      if (wasLocked) {
+        this.lastPointerLockExitAt = performance.now();
+      }
       this.mouseDownLeft = false;
       this.mouseDownRight = false;
       this.adsToggle = false;
+    } else {
+      this.clearPointerLockRetry();
     }
+    this.emitHud();
+  };
+
+  private onPointerLockError = () => {
+    this.pointerLocked = false;
     this.emitHud();
   };
 
@@ -2693,6 +2741,7 @@ export class BlockfrontEngine {
     window.addEventListener('contextmenu', this.onContextMenu);
     window.addEventListener('blur', this.onWindowBlur);
     document.addEventListener('pointerlockchange', this.onPointerLockChange);
+    document.addEventListener('pointerlockerror', this.onPointerLockError);
     window.addEventListener('resize', this.onResize);
     this.renderer.domElement.addEventListener('webglcontextlost', this.onContextLost);
   }
@@ -2701,6 +2750,7 @@ export class BlockfrontEngine {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
+    this.clearPointerLockRetry();
     this.detachNetworkListener();
     this.exitPointerLock();
     window.removeEventListener('keydown', this.onKeyDown);
@@ -2712,6 +2762,7 @@ export class BlockfrontEngine {
     window.removeEventListener('contextmenu', this.onContextMenu);
     window.removeEventListener('blur', this.onWindowBlur);
     document.removeEventListener('pointerlockchange', this.onPointerLockChange);
+    document.removeEventListener('pointerlockerror', this.onPointerLockError);
     window.removeEventListener('resize', this.onResize);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
     this.matLib.dispose();

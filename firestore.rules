@@ -194,7 +194,7 @@ service cloud.firestore {
       // Bounded match history subcollection
       match /matches/{matchId} {
         allow get: if isValidId(userId) && isValidId(matchId) && isOwner(userId);
-        allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow list: if isOwner(userId);
         allow create: if isValidId(userId)
           && isValidId(matchId)
           && isOwner(userId)

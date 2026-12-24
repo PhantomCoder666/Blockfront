@@ -13,6 +13,7 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocFromServer,
@@ -238,8 +239,14 @@ function clampProfilePayload(p: PlayerProfile) {
     unlockedPerks: Array.from(
       new Set(p.unlockedPerks ?? ['lightweight', 'sleight-of-hand', 'quick-fix'])
     ).slice(0, 24),
-    unlockedWeapons: Array.from(new Set(p.unlockedWeapons)).slice(0, MAX_UNLOCKED_WEAPONS),
-    unlockedSkins: Array.from(new Set(p.unlockedSkins)).slice(0, MAX_UNLOCKED_SKINS),
+    unlockedWeapons: (() => {
+      const list = Array.from(new Set(p.unlockedWeapons ?? [])).filter((x) => typeof x === 'string' && x.length > 0).slice(0, MAX_UNLOCKED_WEAPONS);
+      return list.length > 0 ? list : ['vanguard-ar4', 'p14-sidearm', 'combat-blade', 'frag-cube'];
+    })(),
+    unlockedSkins: (() => {
+      const list = Array.from(new Set(p.unlockedSkins ?? [])).filter((x) => typeof x === 'string' && x.length > 0).slice(0, MAX_UNLOCKED_SKINS);
+      return list.length > 0 ? list : ['standard-slate'];
+    })(),
     equippedFinisher: String(p.equippedFinisher ?? 'prism-shatter').slice(0, 40),
     unlockedFinishers: Array.from(new Set(p.unlockedFinishers ?? ['prism-shatter'])).slice(0, 30),
     equippedCharSkin: String(p.equippedCharSkin ?? 'slate-tactician').slice(0, 40),
@@ -273,6 +280,76 @@ export function loadOrCreateProfile(user: User, preferredCallsign?: string): Pro
   return task;
 }
 
+const ALLOWED_PROFILE_KEYS = new Set([
+  'uid', 'callsign', 'level', 'xp', 'keys',
+  'prestige', 'mmr', 'rankedWins', 'rankedMatches', 'rankedPeakMmr', 'weaponMastery',
+  'loadout', 'skins', 'weaponAttachments', 'unlockedAttachments', 'perks', 'unlockedPerks',
+  'unlockedWeapons', 'unlockedSkins',
+  'equippedFinisher', 'unlockedFinishers', 'equippedCharSkin', 'unlockedCharSkins',
+  'battlePass', 'stats', 'challengeDay', 'challenges', 'createdAt', 'updatedAt',
+]);
+
+const LOADOUT_KEYS = ['primary', 'secondary', 'melee', 'utility'] as const;
+const PERK_KEYS = ['mobility', 'handling', 'survivor'] as const;
+const STAT_KEYS = [
+  'wins', 'losses', 'eliminations', 'deaths', 'headshots',
+  'damageDealt', 'matchesPlayed', 'winStreak', 'bestStreak',
+] as const;
+const BP_KEYS = [
+  'seasonId', 'xp', 'premium', 'claimedFree', 'claimedPremium', 'weekKey', 'weeklyMissions',
+] as const;
+
+function hasExactKeys(obj: unknown, keys: readonly string[]): obj is Record<string, unknown> {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const objKeys = Object.keys(obj);
+  return objKeys.length === keys.length && keys.every((k) => k in obj);
+}
+
+function findProfileSchemaIssues(raw: Record<string, unknown>, uid: string): { unknownKeys: string[]; needsRepair: boolean } {
+  const unknownKeys = Object.keys(raw).filter((k) => !ALLOWED_PROFILE_KEYS.has(k));
+  let needsRepair = unknownKeys.length > 0;
+  if (raw.uid !== uid) needsRepair = true;
+  if (typeof raw.callsign !== 'string' || !/^[a-zA-Z0-9_\- ]{2,20}$/.test(raw.callsign)) needsRepair = true;
+  if (!Number.isInteger(raw.level) || (raw.level as number) < 1 || (raw.level as number) > 200) needsRepair = true;
+  if (!Number.isInteger(raw.xp) || (raw.xp as number) < 0 || (raw.xp as number) > 1_000_000) needsRepair = true;
+  if (!Number.isInteger(raw.keys) || (raw.keys as number) < 0 || (raw.keys as number) > 1_000_000) needsRepair = true;
+  if ('prestige' in raw && (!Number.isInteger(raw.prestige) || (raw.prestige as number) < 0 || (raw.prestige as number) > 10)) needsRepair = true;
+  if ('mmr' in raw && (!Number.isInteger(raw.mmr) || (raw.mmr as number) < 0 || (raw.mmr as number) > 10000)) needsRepair = true;
+  if ('rankedWins' in raw && (!Number.isInteger(raw.rankedWins) || (raw.rankedWins as number) < 0)) needsRepair = true;
+  if ('rankedMatches' in raw && (!Number.isInteger(raw.rankedMatches) || (raw.rankedMatches as number) < 0)) needsRepair = true;
+  if ('rankedPeakMmr' in raw && (!Number.isInteger(raw.rankedPeakMmr) || (raw.rankedPeakMmr as number) < 0 || (raw.rankedPeakMmr as number) > 10000)) needsRepair = true;
+  if (!hasExactKeys(raw.loadout, LOADOUT_KEYS) || LOADOUT_KEYS.some((k) => typeof (raw.loadout as Record<string, unknown>)[k] !== 'string' || ((raw.loadout as Record<string, unknown>)[k] as string).length > 40)) needsRepair = true;
+  if (!hasExactKeys(raw.skins, LOADOUT_KEYS) || LOADOUT_KEYS.some((k) => typeof (raw.skins as Record<string, unknown>)[k] !== 'string' || ((raw.skins as Record<string, unknown>)[k] as string).length > 40)) needsRepair = true;
+  if ('perks' in raw && (!hasExactKeys(raw.perks, PERK_KEYS) || PERK_KEYS.some((k) => typeof (raw.perks as Record<string, unknown>)[k] !== 'string' || ((raw.perks as Record<string, unknown>)[k] as string).length > 24))) needsRepair = true;
+  if (!hasExactKeys(raw.stats, STAT_KEYS) || STAT_KEYS.some((k) => !Number.isInteger((raw.stats as Record<string, unknown>)[k]) || ((raw.stats as Record<string, unknown>)[k] as number) < 0)) needsRepair = true;
+  if ('battlePass' in raw) {
+    const bp = raw.battlePass as Record<string, unknown>;
+    if (
+      !hasExactKeys(bp, BP_KEYS) ||
+      typeof bp.seasonId !== 'string' || bp.seasonId.length > 40 ||
+      !Number.isInteger(bp.xp) || (bp.xp as number) < 0 || (bp.xp as number) > 200_000 ||
+      typeof bp.premium !== 'boolean' ||
+      !Array.isArray(bp.claimedFree) || bp.claimedFree.length > 30 ||
+      !Array.isArray(bp.claimedPremium) || bp.claimedPremium.length > 30 ||
+      typeof bp.weekKey !== 'string' || bp.weekKey.length > 16 ||
+      !Array.isArray(bp.weeklyMissions) || bp.weeklyMissions.length > 8
+    ) {
+      needsRepair = true;
+    }
+  }
+  if (!Array.isArray(raw.unlockedWeapons) || raw.unlockedWeapons.length === 0 || raw.unlockedWeapons.length > 64 || typeof raw.unlockedWeapons[0] !== 'string') needsRepair = true;
+  if (!Array.isArray(raw.unlockedSkins) || raw.unlockedSkins.length === 0 || raw.unlockedSkins.length > 48 || typeof raw.unlockedSkins[0] !== 'string') needsRepair = true;
+  if ('weaponMastery' in raw && (!raw.weaponMastery || typeof raw.weaponMastery !== 'object' || Object.keys(raw.weaponMastery).length > 48)) needsRepair = true;
+  if ('weaponAttachments' in raw && (!raw.weaponAttachments || typeof raw.weaponAttachments !== 'object' || Object.keys(raw.weaponAttachments).length > 48)) needsRepair = true;
+  if ('unlockedAttachments' in raw && (!Array.isArray(raw.unlockedAttachments) || raw.unlockedAttachments.length > 32)) needsRepair = true;
+  if ('unlockedPerks' in raw && (!Array.isArray(raw.unlockedPerks) || raw.unlockedPerks.length > 24)) needsRepair = true;
+  if ('unlockedFinishers' in raw && (!Array.isArray(raw.unlockedFinishers) || raw.unlockedFinishers.length > 30)) needsRepair = true;
+  if ('unlockedCharSkins' in raw && (!Array.isArray(raw.unlockedCharSkins) || raw.unlockedCharSkins.length > 30)) needsRepair = true;
+  if (typeof raw.challengeDay !== 'string' || raw.challengeDay.length > 12) needsRepair = true;
+  if (!Array.isArray(raw.challenges) || raw.challenges.length > 5) needsRepair = true;
+  return { unknownKeys, needsRepair };
+}
+
 async function loadOrCreateProfileInternal(user: User, preferredCallsign?: string): Promise<PlayerProfile> {
   let currentPath = `players/${user.uid}`;
   let currentOp: OperationType = OperationType.GET;
@@ -280,7 +357,7 @@ async function loadOrCreateProfileInternal(user: User, preferredCallsign?: strin
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      const raw = snap.data() as PlayerProfile & { updatedAt?: { toMillis?: () => number } };
+      const raw = snap.data() as PlayerProfile & Record<string, unknown> & { updatedAt?: { toMillis?: () => number } };
       const day = todayKey();
       const wk = currentWeekKey();
       const cloudAtts = normalizeAttachmentsMap(raw.weaponAttachments);
@@ -293,17 +370,23 @@ async function loadOrCreateProfileInternal(user: User, preferredCallsign?: strin
         : cloudAtts;
       const resolvedPerks = useLocalPrefs && localPrefs ? localPrefs.perks : cloudPerks;
       const resolvedUnlockedPerks = Array.from(
-        new Set(['lightweight', 'sleight-of-hand', 'quick-fix', ...(raw.unlockedPerks ?? [])])
+        new Set(['lightweight', 'sleight-of-hand', 'quick-fix', ...(Array.isArray(raw.unlockedPerks) ? raw.unlockedPerks : [])])
       ).slice(0, 24);
+      const defaults = createDefaultProfile(user.uid, (typeof raw.callsign === 'string' && raw.callsign) || user.displayName || 'Operator');
       let profile: PlayerProfile = {
-        ...createDefaultProfile(user.uid, raw.callsign || user.displayName || 'Operator'),
+        ...defaults,
         ...raw,
         uid: user.uid,
         isGuest: false,
+        loadout: { ...defaults.loadout, ...(raw.loadout && typeof raw.loadout === 'object' ? raw.loadout : {}) },
+        skins: { ...defaults.skins, ...(raw.skins && typeof raw.skins === 'object' ? raw.skins : {}) },
+        stats: { ...defaults.stats, ...(raw.stats && typeof raw.stats === 'object' ? raw.stats : {}) },
         weaponAttachments: resolvedAtts,
-        unlockedAttachments: Array.from(new Set(raw.unlockedAttachments ?? [])).slice(0, 32),
+        unlockedAttachments: Array.from(new Set(Array.isArray(raw.unlockedAttachments) ? raw.unlockedAttachments : [])).slice(0, 32),
         perks: resolvedPerks,
         unlockedPerks: resolvedUnlockedPerks,
+        challenges: Array.isArray(raw.challenges) ? raw.challenges : defaults.challenges,
+        challengeDay: typeof raw.challengeDay === 'string' ? raw.challengeDay : day,
       };
       const patch: Record<string, unknown> = {};
       const attKeys = new Set([...Object.keys(resolvedAtts), ...Object.keys(cloudAtts)]);
@@ -343,7 +426,23 @@ async function loadOrCreateProfileInternal(user: User, preferredCallsign?: strin
         };
         patch.battlePass = clampedBp;
       }
-      if (Object.keys(patch).length > 0) {
+      const { unknownKeys, needsRepair } = findProfileSchemaIssues(raw, user.uid);
+      if (needsRepair) {
+        console.warn('Repairing legacy player profile schema:', { uid: user.uid, unknownKeys });
+        const clamped = clampProfilePayload(profile);
+        const { uid: _ignoreUid, ...repairFields } = clamped;
+        void _ignoreUid;
+        const repairPayload: Record<string, unknown> = {
+          ...repairFields,
+          updatedAt: serverTimestamp(),
+        };
+        for (const k of unknownKeys) {
+          repairPayload[k] = deleteField();
+        }
+        currentOp = OperationType.UPDATE;
+        await updateDoc(ref, repairPayload);
+        profile = { ...profile, ...clamped, isGuest: false };
+      } else if (Object.keys(patch).length > 0) {
         currentOp = OperationType.UPDATE;
         await updateDoc(ref, {
           ...patch,

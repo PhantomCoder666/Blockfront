@@ -132,24 +132,30 @@ export function MobileTouchHud({
       )}
 
       {/* Top Quick Utility Controls (Pause & Scoreboard) */}
-      <div className="pointer-events-auto fixed left-4 top-16 flex items-center gap-2">
+      <div
+        className={`pointer-events-auto fixed flex gap-1.5 ${
+          hud.inHub
+            ? 'left-4 top-16 flex-row items-center'
+            : 'left-[154px] top-[62px] flex-col items-start'
+        }`}
+      >
         <button
           onClick={onOpenPause}
-          className="flex h-11 items-center gap-1.5 rounded-md border border-white/20 bg-[#0f172a]/88 px-3.5 text-xs font-bold text-white active:scale-95"
+          className="flex h-10 items-center gap-1.5 rounded-md border border-white/20 bg-[#0f172a]/88 px-3 text-xs font-bold text-white active:scale-95"
         >
-          <Menu className="h-4 w-4 text-amber-400" />
+          <Menu className="h-3.5 w-3.5 text-amber-400" />
           Menu
         </button>
         {!hud.inHub && onToggleScoreboard && (
           <button
             onClick={onToggleScoreboard}
-            className="flex h-11 items-center rounded-md border border-white/20 bg-[#0f172a]/88 px-3 text-xs font-semibold text-slate-200 active:scale-95"
+            className="flex h-10 items-center rounded-md border border-white/20 bg-[#0f172a]/88 px-3 text-xs font-semibold text-slate-200 active:scale-95"
           >
             Scores
           </button>
         )}
         {autoFire && (
-          <span className="rounded border border-emerald-400/40 bg-emerald-950/75 px-2.5 py-1 text-[10px] font-bold text-emerald-300">
+          <span className="rounded border border-emerald-400/40 bg-emerald-950/75 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
             AUTO-FIRE ON
           </span>
         )}

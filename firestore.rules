@@ -221,8 +221,17 @@ service cloud.firestore {
         && isOwner(userId)
         && isValidPlayerProfile(incoming(), userId)
         && incoming().uid == existing().uid
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
+        && incoming().diff(existing()).addedKeys().hasOnly([
+          'callsign', 'level', 'xp', 'keys',
+          'prestige', 'mmr', 'rankedWins', 'rankedMatches', 'rankedPeakMmr', 'weaponMastery',
+          'loadout', 'skins', 'weaponAttachments', 'unlockedAttachments', 'perks', 'unlockedPerks',
+          'unlockedWeapons', 'unlockedSkins',
+          'equippedFinisher', 'unlockedFinishers', 'equippedCharSkin', 'unlockedCharSkins',
+          'battlePass', 'stats', 'challengeDay', 'challenges', 'updatedAt'
+        ])
+        && incoming().diff(existing()).changedKeys().hasOnly([
           'callsign', 'level', 'xp', 'keys',
           'prestige', 'mmr', 'rankedWins', 'rankedMatches', 'rankedPeakMmr', 'weaponMastery',
           'loadout', 'skins', 'weaponAttachments', 'unlockedAttachments', 'perks', 'unlockedPerks',

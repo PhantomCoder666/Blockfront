@@ -440,14 +440,30 @@ async function loadOrCreateProfileInternal(user: User, preferredCallsign?: strin
           repairPayload[k] = deleteField();
         }
         currentOp = OperationType.UPDATE;
-        await updateDoc(ref, repairPayload);
+        try {
+          await updateDoc(ref, repairPayload);
+        } catch (updateErr) {
+          console.error('Profile repair update failed; continuing with loaded profile:', {
+            path: currentPath,
+            unknownKeys,
+            error: updateErr instanceof Error ? updateErr.message : String(updateErr),
+          });
+        }
         profile = { ...profile, ...clamped, isGuest: false };
       } else if (Object.keys(patch).length > 0) {
         currentOp = OperationType.UPDATE;
-        await updateDoc(ref, {
-          ...patch,
-          updatedAt: serverTimestamp(),
-        });
+        try {
+          await updateDoc(ref, {
+            ...patch,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (updateErr) {
+          console.error('Profile patch update failed; continuing with loaded profile:', {
+            path: currentPath,
+            patchKeys: Object.keys(patch),
+            error: updateErr instanceof Error ? updateErr.message : String(updateErr),
+          });
+        }
       }
       void syncPublicDirectoryAndLeaderboard(profile).catch(() => {});
       return profile;

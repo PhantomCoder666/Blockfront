@@ -1,4 +1,5 @@
 import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { type User } from 'firebase/auth';
 import { Crown, Link2, Trophy, Users } from 'lucide-react';
 import { AuthModal } from './components/AuthModal';
 import { BattlePassView } from './components/BattlePassView';
@@ -16,6 +17,7 @@ import { WeaponPickModal } from './components/WeaponPickModal';
 import { BlockfrontEngine, type HudState } from './game/engine';
 import {
   acceptFriendRequest,
+  auth,
   loadAccountSettings,
   loadFriendships,
   loadGlobalLeaderboard,
@@ -622,6 +624,54 @@ function BlockfrontApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const hydrateAuthenticatedUser = useCallback(async (user: User): Promise<boolean> => {
+    try {
+      const cloudProfile = await loadOrCreateProfile(user);
+      profileRef.current = cloudProfile;
+      setProfile(cloudProfile);
+      setIsAuthenticated(true);
+      setShowAuthModal(false);
+      engineRef.current?.setIdentity(
+        cloudProfile.uid,
+        cloudProfile.callsign,
+        cloudProfile.loadout,
+        cloudProfile.skins,
+        cloudProfile
+      );
+      gameNetwork.connect({
+        playerId: cloudProfile.uid,
+        callsign: cloudProfile.callsign,
+        loadout: cloudProfile.loadout,
+        skins: cloudProfile.skins,
+        attachments: cloudProfile.weaponAttachments,
+        perks: cloudProfile.perks,
+        mmr: cloudProfile.mmr ?? 1000,
+        prestige: cloudProfile.prestige ?? 0,
+      });
+      const [acctSettings, matches, leaders, friends] = await Promise.all([
+        loadAccountSettings(user.uid).catch(() => null),
+        loadRecentMatches(user.uid).catch(() => []),
+        loadGlobalLeaderboard(50).catch(() => []),
+        loadFriendships(user.uid).catch(() => []),
+      ]);
+      if (acctSettings) {
+        setSettings(acctSettings);
+        engineRef.current?.setSettings(acctSettings);
+      }
+      setMatchHistory(matches);
+      setLeaderboard(leaders);
+      engineRef.current?.updateLeaderboardBoard(leaders);
+      setFriendships(friends);
+      return true;
+    } catch (err) {
+      console.error('Failed to load Firebase profile:', err);
+      notify('Could not sync cloud profile. Please try again.');
+      return false;
+    } finally {
+      setAuthReady(true);
+    }
+  }, [notify]);
+
   // Firebase bootstrap & auth listener
   useEffect(() => {
     testFirestoreConnection().catch(() => {});
@@ -629,41 +679,7 @@ function BlockfrontApp() {
       if (user) {
         setIsAuthenticated(true);
         setShowAuthModal(false);
-        try {
-          const cloudProfile = await loadOrCreateProfile(user);
-          profileRef.current = cloudProfile;
-          setProfile(cloudProfile);
-          engineRef.current?.setIdentity(cloudProfile.uid, cloudProfile.callsign, cloudProfile.loadout, cloudProfile.skins, cloudProfile);
-          gameNetwork.connect({
-            playerId: cloudProfile.uid,
-            callsign: cloudProfile.callsign,
-            loadout: cloudProfile.loadout,
-            skins: cloudProfile.skins,
-            attachments: cloudProfile.weaponAttachments,
-            perks: cloudProfile.perks,
-            mmr: cloudProfile.mmr ?? 1000,
-            prestige: cloudProfile.prestige ?? 0,
-          });
-          const [acctSettings, matches, leaders, friends] = await Promise.all([
-            loadAccountSettings(user.uid),
-            loadRecentMatches(user.uid),
-            loadGlobalLeaderboard(50).catch(() => []),
-            loadFriendships(user.uid).catch(() => []),
-          ]);
-          if (acctSettings) {
-            setSettings(acctSettings);
-            engineRef.current?.setSettings(acctSettings);
-          }
-          setMatchHistory(matches);
-          setLeaderboard(leaders);
-          engineRef.current?.updateLeaderboardBoard(leaders);
-          setFriendships(friends);
-        } catch (err) {
-          console.error('Failed to load Firebase profile:', err);
-          notify('Could not sync cloud profile. Please try again.');
-        } finally {
-          setAuthReady(true);
-        }
+        await hydrateAuthenticatedUser(user);
       } else {
         const pending = pendingPrefsSyncRef.current;
         if (pending && pending.timer !== null) {
@@ -690,7 +706,7 @@ function BlockfrontApp() {
       }
     });
     return unsub;
-  }, [notify]);
+  }, [hydrateAuthenticatedUser]);
 
   useEffect(() => {
     if (authReady && (!isAuthenticated || showAuthModal)) {
@@ -1957,11 +1973,17 @@ function BlockfrontApp() {
       {/* Auth Gate: only Username + Password or Google sign-in */}
       {authReady && (!isAuthenticated || showAuthModal) && (
         <AuthModal
-          dismissible={isAuthenticated}
+          dismissible={isAuthenticated && !profile.isGuest}
           onClose={() => setShowAuthModal(false)}
           onSuccess={() => {
             setShowAuthModal(false);
-            notify('Signed in to Blockfront.');
+            if (auth.currentUser) {
+              void hydrateAuthenticatedUser(auth.currentUser).then((ok) => {
+                if (ok) notify('Signed in to Blockfront.');
+              });
+            } else {
+              notify('Signed in to Blockfront.');
+            }
           }}
         />
       )}
